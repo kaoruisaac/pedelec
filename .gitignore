@@ -54,6 +54,7 @@ desktop.ini
 .design/
 .playwright-mcp/
 .serena/
+.stfolder
 
 # Agents
 .codex/config.toml
