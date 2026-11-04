@@ -1044,12 +1044,12 @@ mod tests {
         let manifest = bundled_effort_wizard_manifest().unwrap();
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.providers.len(), 4);
-        assert_eq!(manifest.providers[&WizardProviderCode::Codex].revision, 3);
-        assert_eq!(manifest.providers[&WizardProviderCode::Claude].revision, 3);
+        assert_eq!(manifest.providers[&WizardProviderCode::Codex].revision, 4);
+        assert_eq!(manifest.providers[&WizardProviderCode::Claude].revision, 4);
         assert_eq!(manifest.providers[&WizardProviderCode::Cursor].revision, 5);
         assert_eq!(
             manifest.providers[&WizardProviderCode::Antigravity].revision,
-            2
+            3
         );
         assert_eq!(
             manifest.providers[&WizardProviderCode::Codex].profiles.low,
@@ -1074,7 +1074,7 @@ mod tests {
             manifest.providers[&WizardProviderCode::Claude]
                 .profiles
                 .high,
-            vec!["--model", "claude-fable-5-1", "--effort", "medium"]
+            vec!["--model", "claude-opus-5-5", "--effort", "xhigh"]
         );
         assert_eq!(
             manifest.providers[&WizardProviderCode::Cursor].profiles.low,
@@ -1104,7 +1104,7 @@ mod tests {
             manifest.providers[&WizardProviderCode::Antigravity]
                 .profiles
                 .default,
-            vec!["--model", "gemini-3.8-flash-high", "--effort", "high"]
+            vec!["--model", "gemini-3.8-flash", "--effort", "high"]
         );
     }
 
@@ -1190,13 +1190,13 @@ mod tests {
         assert_eq!(plan.entry_probe, "premium");
         assert_eq!(
             plan.transition_after_supported("premium").unwrap().confirms,
-            vec![EffortLevel::High]
+            vec![EffortLevel::High, EffortLevel::Default]
         );
         assert_eq!(
             plan.transition_after_supported("baseline")
                 .unwrap()
                 .confirms,
-            vec![EffortLevel::Low, EffortLevel::Default]
+            vec![EffortLevel::Low]
         );
         assert_eq!(
             plan.transition_after_not_entitled("premium")
@@ -1368,7 +1368,7 @@ mod tests {
                 .get(&WizardProviderCode::Codex)
                 .unwrap()
                 .applied_preset_revision,
-            Some(3)
+            Some(manifest.providers[&WizardProviderCode::Codex].revision)
         );
         assert_eq!(
             read_settings_file(&temp.path().join("settings.json")).unwrap(),
@@ -1381,9 +1381,9 @@ mod tests {
         let settings = PedelecSettings::default();
         let current = settings.provider_settings.claude.efforts_args.clone();
         let (temp, runtime) = runtime_with_settings(settings);
-        let profiles = &bundled_effort_wizard_manifest().unwrap().providers
-            [&WizardProviderCode::Claude]
-            .profiles;
+        let manifest = bundled_effort_wizard_manifest().unwrap();
+        let claude = &manifest.providers[&WizardProviderCode::Claude];
+        let profiles = &claude.profiles;
         let result = runtime
             .apply_effort_wizard_patch(patch_for(
                 WizardProviderCode::Claude,
@@ -1412,7 +1412,7 @@ mod tests {
                 .get(&WizardProviderCode::Claude)
                 .unwrap()
                 .applied_preset_revision,
-            Some(3)
+            Some(claude.revision)
         );
 
         let before = read_settings_file(&temp.path().join("settings.json")).unwrap();
@@ -1447,16 +1447,16 @@ mod tests {
         settings.provider_settings.claude.efforts_args.default =
             vec!["--model".into(), "current".into()];
         let (temp, runtime) = runtime_with_settings(settings.clone());
-        let codex_profiles = &bundled_effort_wizard_manifest().unwrap().providers
-            [&WizardProviderCode::Codex]
-            .profiles;
+        let manifest = bundled_effort_wizard_manifest().unwrap();
+        let codex = &manifest.providers[&WizardProviderCode::Codex];
+        let codex_profiles = &codex.profiles;
         let stale = EffortWizardProviderApplyPatch {
             provider: WizardProviderCode::Codex,
-            preset_revision: 3,
+            preset_revision: codex.revision,
             expected_current_efforts: EffortsArgs::default(),
             confirmed_recommendation: EffortWizardProviderRecommendation {
                 provider: WizardProviderCode::Codex,
-                preset_revision: 3,
+                preset_revision: codex.revision,
                 confirmed: EffortWizardConfirmedProfiles {
                     default: Some(codex_profiles.default.clone()),
                     ..Default::default()
@@ -1469,16 +1469,15 @@ mod tests {
             },
             can_advance_revision: true,
         };
-        let claude_profiles = &bundled_effort_wizard_manifest().unwrap().providers
-            [&WizardProviderCode::Claude]
-            .profiles;
+        let claude = &manifest.providers[&WizardProviderCode::Claude];
+        let claude_profiles = &claude.profiles;
         let valid = EffortWizardProviderApplyPatch {
             provider: WizardProviderCode::Claude,
-            preset_revision: 3,
+            preset_revision: claude.revision,
             expected_current_efforts: settings.provider_settings.claude.efforts_args.clone(),
             confirmed_recommendation: EffortWizardProviderRecommendation {
                 provider: WizardProviderCode::Claude,
-                preset_revision: 3,
+                preset_revision: claude.revision,
                 confirmed: EffortWizardConfirmedProfiles {
                     default: Some(claude_profiles.default.clone()),
                     ..Default::default()

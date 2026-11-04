@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "providers": {
     "codex": {
-      "revision": 3,
+      "revision": 4,
       "profiles": {
         "low": [
           "-m",
@@ -12,9 +12,9 @@
         ],
         "default": [
           "-m",
-          "gpt-6-sol",
+          "gpt-6.1-sol",
           "-c",
-          "model_reasoning_effort=\"medium\""
+          "model_reasoning_effort=\"high\""
         ],
         "high": [
           "-m",
@@ -34,64 +34,6 @@
             "model_reasoning_effort=\"medium\""
           ],
           "onSupported": {
-            "confirms": ["high", "default"],
-            "nextProbe": "baseline"
-          },
-          "onNotEntitled": {
-            "confirms": [],
-            "nextProbe": "baseline"
-          }
-        },
-        {
-          "id": "baseline",
-          "args": [
-            "-m",
-            "gpt-6-luna",
-            "-c",
-            "model_reasoning_effort=\"xhigh\""
-          ],
-          "onSupported": {
-            "confirms": ["low"]
-          },
-          "onNotEntitled": {
-            "confirms": []
-          }
-        }
-      ]
-    },
-    "claude": {
-      "revision": 3,
-      "profiles": {
-        "low": [
-          "--model",
-          "claude-sonnet-5",
-          "--effort",
-          "low"
-        ],
-        "default": [
-          "--model",
-          "claude-opus-5-5",
-          "--effort",
-          "medium"
-        ],
-        "high": [
-          "--model",
-          "claude-fable-5-1",
-          "--effort",
-          "medium"
-        ]
-      },
-      "entryProbe": "premium",
-      "probes": [
-        {
-          "id": "premium",
-          "args": [
-            "--model",
-            "claude-fable-5-1",
-            "--effort",
-            "medium"
-          ],
-          "onSupported": {
             "confirms": ["high"],
             "nextProbe": "baseline"
           },
@@ -103,13 +45,71 @@
         {
           "id": "baseline",
           "args": [
-            "--model",
-            "claude-opus-5-5",
-            "--effort",
-            "medium"
+            "-m",
+            "gpt-6.1-sol",
+            "-c",
+            "model_reasoning_effort=\"high\""
           ],
           "onSupported": {
             "confirms": ["low", "default"]
+          },
+          "onNotEntitled": {
+            "confirms": []
+          }
+        }
+      ]
+    },
+    "claude": {
+      "revision": 4,
+      "profiles": {
+        "low": [
+          "--model",
+          "claude-sonnet-5-5",
+          "--effort",
+          "low"
+        ],
+        "default": [
+          "--model",
+          "claude-opus-5-5",
+          "--effort",
+          "medium"
+        ],
+        "high": [
+          "--model",
+          "claude-opus-5-5",
+          "--effort",
+          "xhigh"
+        ]
+      },
+      "entryProbe": "premium",
+      "probes": [
+        {
+          "id": "premium",
+          "args": [
+            "--model",
+            "claude-opus-5-5",
+            "--effort",
+            "xhigh"
+          ],
+          "onSupported": {
+            "confirms": ["high", "default"],
+            "nextProbe": "baseline"
+          },
+          "onNotEntitled": {
+            "confirms": [],
+            "nextProbe": "baseline"
+          }
+        },
+        {
+          "id": "baseline",
+          "args": [
+            "--model",
+            "claude-sonnet-5-5",
+            "--effort",
+            "low"
+          ],
+          "onSupported": {
+            "confirms": ["low"]
           },
           "onNotEntitled": {
             "confirms": []
@@ -176,23 +176,23 @@
       ]
     },
     "antigravity": {
-      "revision": 2,
+      "revision": 3,
       "profiles": {
         "low": [
           "--model",
-          "gemini-3.8-flash-low",
+          "gemini-3.5-flash-lite",
           "--effort",
           "low"
         ],
         "default": [
           "--model",
-          "gemini-3.8-flash-high",
+          "gemini-3.8-flash",
           "--effort",
           "high"
         ],
         "high": [
           "--model",
-          "gemini-3.1-pro-high",
+          "gemini-4-argon",
           "--effort",
           "high"
         ]
@@ -203,7 +203,7 @@
           "id": "premium",
           "args": [
             "--model",
-            "gemini-3.1-pro-high",
+            "gemini-4-argon",
             "--effort",
             "high"
           ],
@@ -220,7 +220,7 @@
           "id": "baseline",
           "args": [
             "--model",
-            "gemini-3.8-flash-high",
+            "gemini-3.8-flash",
             "--effort",
             "high"
           ],
