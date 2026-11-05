@@ -174,6 +174,14 @@ impl<D> SelectionRouter<D> {
         result
     }
 
+    /// The generation a thread is bound to. Stop must reach exactly that
+    /// generation and must never create or rebind one.
+    pub fn bound(&self, thread_id: &str) -> Option<Arc<D>> {
+        let state = self.state.lock().ok()?;
+        let key = state.bindings.get(thread_id)?;
+        state.generations.get(key).cloned()
+    }
+
     pub fn for_each(&self, mut visit: impl FnMut(&D)) {
         let dispatchers = self
             .state

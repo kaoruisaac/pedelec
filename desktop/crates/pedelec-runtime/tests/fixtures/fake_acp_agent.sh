@@ -54,7 +54,18 @@ while IFS= read -r line; do
       session_id=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       case "$line" in *'"text":"malformed"'*) printf 'not-json\n'; exit 7 ;; esac
       case "$line" in
-        *'"text":"wait-for-cancel"'*)
+        *cancel-no-terminal*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"cancel-message","content":{"type":"text","text":"before cancel"}}}}\n' "$session_id"
+          IFS= read -r cancel_line
+          printf '%s\n' "$cancel_line" >> "$FAKE_ACP_LOG"
+          continue ;;
+        *cancel-natural*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"cancel-message","content":{"type":"text","text":"finished anyway"}}}}\n' "$session_id"
+          IFS= read -r cancel_line
+          printf '%s\n' "$cancel_line" >> "$FAKE_ACP_LOG"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+          continue ;;
+        *wait-for-cancel*)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","messageId":"cancel-message","content":{"type":"text","text":"before cancel"}}}}\n' "$session_id"
           IFS= read -r cancel_line
           printf '%s\n' "$cancel_line" >> "$FAKE_ACP_LOG"

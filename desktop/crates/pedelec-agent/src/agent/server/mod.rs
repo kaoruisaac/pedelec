@@ -6,6 +6,7 @@ pub use cli::{parse_cli, CliAction, ServeCommand};
 pub use protocol::{PROTOCOL_VERSION, SERVER_NAME};
 
 use super::backend::{InferenceBackend, ModelCapabilities};
+use super::cancellation::{TurnCancellation, TURN_INTERRUPTED};
 use super::config::{AgentSessionConfig, PedelecAgentServerConfig};
 use super::error::AgentError;
 use super::events::{AgentTurnSink, TurnToolResult};
@@ -14,10 +15,10 @@ use super::sandbox::canonicalize_workspace_path;
 use super::session::AgentSession;
 use protocol::{
     assistant_delta_params, assistant_message_params, completed_failed_params,
-    completed_success_params, decode_params, invalid_params, method_not_found, notification,
-    parse_request_line, rpc_error, rpc_result, tool_call_params, tool_result_params, turn_identity,
-    usage_params, InitializeParams, JsonRpcRequest, ProtocolWriter, SessionCloseParams,
-    SessionOpenParams, TurnStartParams,
+    completed_interrupted_params, completed_success_params, decode_params, invalid_params,
+    method_not_found, notification, parse_request_line, rpc_error, rpc_result, tool_call_params,
+    tool_result_params, turn_identity, usage_params, InitializeParams, JsonRpcRequest,
+    ProtocolWriter, SessionCloseParams, SessionOpenParams, TurnCancelParams, TurnStartParams,
 };
 use registry::{
     AttachmentState, RegisterError, RegistryLookup, SessionAttachment, SessionRegistry,
@@ -181,6 +182,7 @@ impl PedelecAgentServer {
             "initialize" => self.handle_initialize(request),
             "session/open" => self.handle_session_open(request),
             "turn/start" => self.handle_turn_start(request),
+            "turn/cancel" => self.handle_turn_cancel(request),
             "session/close" => self.handle_session_close(request),
             "shutdown" => self.handle_shutdown(request),
             other => self
@@ -400,6 +402,7 @@ impl PedelecAgentServer {
         };
 
         let generation = attachment.current_generation();
+        let cancellation = Arc::new(TurnCancellation::default());
         {
             let mut control = lock_mutex(&attachment.control);
             if control.committed_turn_ids.contains(&params.turn_id) {
@@ -448,6 +451,7 @@ impl PedelecAgentServer {
             control.state = AttachmentState::Running {
                 turn_id: params.turn_id.clone(),
             };
+            control.cancellation = Some(Arc::clone(&cancellation));
         }
 
         let response = rpc_result(
@@ -474,7 +478,53 @@ impl PedelecAgentServer {
         let server = Arc::clone(self);
         let _ = thread::Builder::new()
             .name(format!("pedelec-agent-turn-{}", params.turn_id))
-            .spawn(move || server.run_turn_worker(attachment, params, generation));
+            .spawn(move || server.run_turn_worker(attachment, params, generation, cancellation));
+    }
+
+    /// Acknowledges a cancel without waiting for it: the turn's outcome is
+    /// reported by its own `turn/completed`. This must not touch the session
+    /// mutex, the session, or any other attachment.
+    fn handle_turn_cancel(&self, request: JsonRpcRequest) {
+        let params: TurnCancelParams = match decode_params(&request.id, request.params) {
+            Ok(params) => params,
+            Err(frame) => {
+                self.writer.write_value(&frame);
+                return;
+            }
+        };
+        if params.thread_id.trim().is_empty()
+            || params.session_id.trim().is_empty()
+            || params.turn_id.trim().is_empty()
+        {
+            self.writer.write_value(&invalid_params(
+                request.id,
+                "threadId, sessionId, and turnId are required.",
+            ));
+            return;
+        }
+        let attachment = match self.lookup_attachment(&params.thread_id, &params.session_id) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                self.writer.write_value(&rpc_error(request.id, error));
+                return;
+            }
+        };
+        let accepted = {
+            let control = lock_mutex(&attachment.control);
+            matches!(&control.state, AttachmentState::Running { turn_id } if turn_id == &params.turn_id)
+                && control
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(|cancellation| cancellation.cancel())
+        };
+        self.writer.write_value(&rpc_result(
+            request.id,
+            json!({
+                "turnId": params.turn_id,
+                "accepted": accepted,
+                "alreadyFinished": !accepted
+            }),
+        ));
     }
 
     fn run_turn_worker(
@@ -482,6 +532,7 @@ impl PedelecAgentServer {
         attachment: Arc<SessionAttachment>,
         params: TurnStartParams,
         generation: u64,
+        cancellation: Arc<TurnCancellation>,
     ) {
         let mut sink = ProtocolTurnSink {
             writer: &self.writer,
@@ -493,7 +544,7 @@ impl PedelecAgentServer {
         };
         let result = {
             let mut session = lock_mutex(&attachment.session);
-            session.run_turn(&params.turn_id, &params.message, &mut sink)
+            session.run_turn_cancellable(&params.turn_id, &params.message, &mut sink, &cancellation)
         };
         if !attachment.gate.is_live(generation) {
             finish_turn(&attachment, &params.turn_id);
@@ -507,6 +558,7 @@ impl PedelecAgentServer {
                     if matches!(&control.state, AttachmentState::Running { turn_id } if turn_id == &params.turn_id)
                     {
                         control.state = AttachmentState::Ready;
+                        control.cancellation = None;
                     }
                 }
                 attachment.emit(
@@ -528,6 +580,23 @@ impl PedelecAgentServer {
                     notification(
                         "turn/completed",
                         completed_success_params(
+                            &params.thread_id,
+                            &params.session_id,
+                            &params.turn_id,
+                        ),
+                    ),
+                );
+            }
+            Err(error) if error.code == TURN_INTERRUPTED => {
+                // Ready before the terminal, so the client's next turn cannot
+                // find this one still running.
+                finish_turn(&attachment, &params.turn_id);
+                attachment.emit(
+                    &self.writer,
+                    generation,
+                    notification(
+                        "turn/completed",
+                        completed_interrupted_params(
                             &params.thread_id,
                             &params.session_id,
                             &params.turn_id,
@@ -874,6 +943,7 @@ fn finish_turn(attachment: &SessionAttachment, turn_id: &str) {
     if matches!(&control.state, AttachmentState::Running { turn_id: current } if current == turn_id)
     {
         control.state = AttachmentState::Ready;
+        control.cancellation = None;
     }
 }
 

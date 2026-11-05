@@ -11,6 +11,8 @@ const SDK_EXTERNAL_PORT_NAME = "pedelec-sdk-external";
 const PAGE_ACTIVITY_MESSAGE_TYPE = "page_activity";
 const SDK_HELLO_MESSAGE_TYPE = "sdk_hello";
 const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
+/** Longer than Core's own stop deadline, so Core normally reports the failure first. */
+const STOP_CONFIRMATION_TIMEOUT_MS = 20_000;
 
 export type PedelecOptions = {
   runtimeFullAccess?: boolean;
@@ -689,8 +691,21 @@ type PendingOperation = {
   reject: (error: PedelecError) => void;
   priorStatus: PedelecSessionStatus;
   requestSettled: boolean;
+  /** Settles once the bridge has answered the request that started this operation. */
+  requestDone?: Promise<void>;
   completed?: { success: boolean; error?: PedelecError };
 };
+
+type OperationOutcome = { success: boolean; error?: PedelecError };
+
+type StopWaiter = {
+  operationId: string;
+  resolve: () => void;
+  reject: (error: PedelecError) => void;
+  timeoutId: ReturnType<typeof setTimeout>;
+};
+
+type StopSessionResult = { noOp?: boolean; targetOperationId?: string };
 
 type ActiveTurn = {
   turnId: string;
@@ -2140,6 +2155,10 @@ export class PedelecSession<TToolName extends string = string> {
   private preparePromise: Promise<void> | null = null;
   private uploadPromise: Promise<AssetPath> | null = null;
   private reactivationPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private stopWaiter: StopWaiter | null = null;
+  private readonly userTurnPromises = new Set<Promise<void>>();
+  private lastTerminal: (OperationOutcome & { operationId: string }) | null = null;
   private ending = false;
   private prepared = false;
   private autoEndOnDisconnect: boolean;
@@ -2233,7 +2252,141 @@ export class PedelecSession<TToolName extends string = string> {
     return this.preparePromise;
   }
 
-  async sendText(text: string): Promise<void> {
+  sendText(text: string): Promise<void> {
+    const turnPromise = this.startUserTurn(text);
+    this.userTurnPromises.add(turnPromise);
+    const forget = () => this.userTurnPromises.delete(turnPromise);
+    turnPromise.then(forget, forget);
+    return turnPromise;
+  }
+
+  /**
+   * Stops the running user turn without ending the session. The turn's
+   * `sendText()` rejects with `TURN_INTERRUPTED`, and this resolves once the
+   * provider has confirmed the stop and the session can take another turn.
+   * Resolves immediately when nothing is running, and also when the turn
+   * finishes on its own first. Rejects, leaving the session unusable, when the
+   * stop cannot be confirmed.
+   */
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    if (this.transportDetached || this.ending || this.status === "ended") {
+      return Promise.reject(makeError("SESSION_ENDED", "session has ended", { sessionId: this.sessionId }));
+    }
+    if (this.preparePromise || this.activeTurn?.kind === "prepare") {
+      return Promise.reject(makeError("SESSION_BUSY", "prepare cannot be stopped", { sessionId: this.sessionId }));
+    }
+
+    // The caller asked for this rejection. It may settle before they attach a
+    // handler to `sendText()`, which must not surface as an unhandled rejection.
+    for (const turnPromise of this.userTurnPromises) turnPromise.catch(() => {});
+
+    const clear = () => {
+      this.stopPromise = null;
+    };
+    const stopping = this.runStop(this.activeTurn?.turnId);
+    this.stopPromise = stopping;
+    stopping.then(clear, clear);
+    return stopping;
+  }
+
+  private async runStop(expectedOperationId: string | undefined): Promise<void> {
+    // Registered before the request: the terminal may overtake its ACK.
+    let terminal = expectedOperationId ? this.waitForStopTerminal(expectedOperationId) : null;
+    const sendTextDelivered = this.pendingOperation?.requestDone;
+    try {
+      let ack = await this.requestStop(expectedOperationId);
+      if (ack.noOp && !ack.targetOperationId && terminal && sendTextDelivered) {
+        // This stop reached Core ahead of its own `sendText()`, so nothing was
+        // running yet. Asking again keeps the turn from slipping past it.
+        await sendTextDelivered;
+        if (this.stopWaiter?.operationId === expectedOperationId) {
+          ack = await this.requestStop(expectedOperationId);
+        }
+      }
+      if (ack.noOp && !ack.targetOperationId) {
+        // Core is idle and has never seen this operation, so no terminal exists.
+        this.cancelStopWaiter(expectedOperationId);
+        return;
+      }
+      if (!terminal && ack.targetOperationId && !ack.noOp) {
+        terminal = this.adoptStopTarget(ack.targetOperationId);
+      }
+    } catch (err) {
+      this.cancelStopWaiter(expectedOperationId);
+      throw stopError(normalizeError(err, "STOP_SESSION_FAILED", "stop failed"));
+    }
+    await terminal;
+  }
+
+  private async requestStop(expectedOperationId: string | undefined): Promise<StopSessionResult> {
+    const result = await this.client.request<StopSessionResult | undefined>("stop_session", {
+      sessionId: this.sessionId,
+      ...(expectedOperationId ? { expectedOperationId } : {}),
+    });
+    return result ?? {};
+  }
+
+  /** Core is authoritative about active work, even when this SDK has no local turn for it. */
+  private adoptStopTarget(operationId: string): Promise<void> {
+    const finished = this.lastTerminal;
+    if (finished?.operationId === operationId) {
+      return isStopSuccess(finished)
+        ? Promise.resolve()
+        : Promise.reject(stopError(finished.error ?? makeError("SESSION_ERROR", "session operation failed")));
+    }
+    if (this.activeTurn?.turnId !== operationId) {
+      this.activeTurn = {
+        turnId: operationId,
+        turnStartedAt: Date.now(),
+        kind: "user",
+        external: true,
+      };
+    }
+    return this.waitForStopTerminal(operationId);
+  }
+
+  private waitForStopTerminal(operationId: string): Promise<void> {
+    const terminal = new Promise<void>((resolve, reject) => {
+      const timeoutId = setTimeout(() => {
+        this.stopWaiter = null;
+        reject(makeError("TURN_STOP_FAILED", "stop was not confirmed in time", {
+          sessionId: this.sessionId,
+          operationId,
+        }));
+      }, STOP_CONFIRMATION_TIMEOUT_MS);
+      this.stopWaiter = { operationId, resolve, reject, timeoutId };
+    });
+    // `runStop` awaits this only after its request, which may fail first.
+    terminal.catch(() => {});
+    return terminal;
+  }
+
+  private cancelStopWaiter(operationId: string | undefined): void {
+    const waiter = this.stopWaiter;
+    if (!waiter || waiter.operationId !== operationId) return;
+    clearTimeout(waiter.timeoutId);
+    this.stopWaiter = null;
+    waiter.resolve();
+  }
+
+  private settleStop(operationId: string, outcome: OperationOutcome): void {
+    const waiter = this.stopWaiter;
+    if (!waiter || waiter.operationId !== operationId) return;
+    clearTimeout(waiter.timeoutId);
+    this.stopWaiter = null;
+    if (isStopSuccess(outcome)) {
+      waiter.resolve();
+    } else {
+      waiter.reject(stopError(outcome.error ?? makeError("SESSION_ERROR", "session operation failed")));
+    }
+  }
+
+  private failStop(error: PedelecError): void {
+    if (this.stopWaiter) this.settleStop(this.stopWaiter.operationId, { success: false, error });
+  }
+
+  private async startUserTurn(text: string): Promise<void> {
     if (this.preparePromise) {
       try {
         await this.preparePromise;
@@ -2265,7 +2418,7 @@ export class PedelecSession<TToolName extends string = string> {
       };
     });
 
-    void this.client
+    const requestDone = this.client
       .request("send_text", {
         sessionId: this.sessionId,
         text,
@@ -2278,6 +2431,9 @@ export class PedelecSession<TToolName extends string = string> {
         if (!this.transportDetached) this.emitError(error, { source: "sdk" });
         this.failOperationFromRequest(turn, error);
       });
+    // TypeScript cannot see the assignment made inside the Promise executor.
+    const pending = this.pendingOperation as PendingOperation | null;
+    if (pending?.turn.turnId === turn.turnId) pending.requestDone = requestDone;
 
     return operationPromise;
   }
@@ -2566,10 +2722,11 @@ export class PedelecSession<TToolName extends string = string> {
     }
 
     if (event.type === "operation_completed") {
+      this.lastTerminal = { operationId: event.operationId, success: event.success, error: event.error };
       if (!this.matchesActiveOperation(event.operationId)) return;
       if (this.activeTurn?.kind !== event.operationKind) return;
       this.authoritativePendingToolRequest = null;
-      this.setStatus(event.success ? "idle" : event.operationKind === "prepare" ? "idle" : "error", meta);
+      this.setStatus(terminalStatus(event.operationKind, event.success, event.error), meta);
       this.completeOperation(this.activeTurn, event.success, event.error);
       return;
     }
@@ -2594,6 +2751,14 @@ export class PedelecSession<TToolName extends string = string> {
     if (snapshot.status === "idle") this.ending = false;
     const active = snapshot.activeOperation;
     const pending = this.pendingOperation;
+    const lastCompleted = snapshot.lastCompletedOperation;
+    if (lastCompleted) {
+      this.lastTerminal = {
+        operationId: lastCompleted.operationId,
+        success: lastCompleted.success,
+        error: lastCompleted.error,
+      };
+    }
     this.reconcileRecoveredToolCalls(snapshot);
     if (!pending) {
       this.setStatus(coreStatusToSdkStatus(snapshot.status), meta);
@@ -2608,6 +2773,9 @@ export class PedelecSession<TToolName extends string = string> {
       } else if (this.activeTurn?.external) {
         this.activeTurn = null;
       }
+      if (!active && this.stopWaiter && lastCompleted?.operationId === this.stopWaiter.operationId) {
+        this.settleStop(lastCompleted.operationId, lastCompleted);
+      }
       if (snapshot.status === "ended") this.markEnded(meta);
       return;
     }
@@ -2620,7 +2788,7 @@ export class PedelecSession<TToolName extends string = string> {
 
     const completed = snapshot.lastCompletedOperation;
     if (completed?.operationId === pending.turn.turnId && completed.operationKind === pending.turn.kind) {
-      this.setStatus(completed.success ? "idle" : completed.operationKind === "prepare" ? "idle" : "error", meta);
+      this.setStatus(terminalStatus(completed.operationKind, completed.success, completed.error), meta);
       this.completeOperation(pending.turn, completed.success, completed.error);
       return;
     }
@@ -2651,6 +2819,7 @@ export class PedelecSession<TToolName extends string = string> {
     this.setStatus("error", { source: "sdk" });
     this.emitError(error, { source: "sdk" });
     this.rejectActivePending(error);
+    this.failStop(error);
   }
 
   private async handleToolCallOnce(
@@ -2700,6 +2869,8 @@ export class PedelecSession<TToolName extends string = string> {
     }
 
     if (this.transportDetached || !this.isAuthoritativeToolRequestCurrent(event)) return;
+    // Core dropped this request when it admitted the stop.
+    if (this.stopWaiter?.operationId === event.operationId) return;
 
     try {
       await this.client.request("submit_tool_result", {
@@ -2729,6 +2900,7 @@ export class PedelecSession<TToolName extends string = string> {
     }
     const error = makeError("SESSION_ENDED", "session has ended", { sessionId: this.sessionId });
     if (this.activeTurn) this.rejectOperation(this.activeTurn, error);
+    this.failStop(error);
   }
 
   private emitError(error: PedelecError, meta: EventDispatchMeta = { source: "sdk" }): void {
@@ -2811,6 +2983,7 @@ export class PedelecSession<TToolName extends string = string> {
     const pending = this.pendingOperation;
     if (!pending || pending.turn.turnId !== turn.turnId) {
       if (this.activeTurn?.turnId === turn.turnId && turn.external) this.finishActiveTurn(turn);
+      this.settleStop(turn.turnId, { success, error });
       return;
     }
     pending.completed = { success, error };
@@ -2822,12 +2995,15 @@ export class PedelecSession<TToolName extends string = string> {
     const turn = pending.turn;
     this.pendingOperation = null;
     this.finishActiveTurn(turn);
+    // Settled only now, so a resolved `stop()` means `sendText()` is free again.
+    this.settleStop(turn.turnId, pending.completed);
     if (pending.completed.success) pending.resolve();
     else pending.reject(pending.completed.error ?? makeError("SESSION_ERROR", "session operation failed"));
   }
 
   private rejectOperation(turn: ActiveTurn, error: PedelecError): void {
     const pending = this.pendingOperation;
+    this.settleStop(turn.turnId, { success: false, error });
     if (pending && pending.turn.turnId === turn.turnId) {
       this.pendingOperation = null;
       this.finishActiveTurn(turn);
@@ -3261,6 +3437,25 @@ function getCurrentOrigin(pageWindow: Window | null): string | null {
 
 function isExtensionUnavailableError(error: PedelecError): boolean {
   return error.code === "EXTENSION_UNAVAILABLE" || error.code === "EXTENSION_DISCONNECTED";
+}
+
+function isStopSuccess(outcome: OperationOutcome): boolean {
+  return outcome.success || outcome.error?.code === "TURN_INTERRUPTED";
+}
+
+function terminalStatus(
+  operationKind: "user" | "prepare",
+  success: boolean,
+  error?: PedelecError,
+): PedelecSessionStatus {
+  return success || operationKind === "prepare" || error?.code === "TURN_INTERRUPTED" ? "idle" : "error";
+}
+
+/** `stop()` reports the SDK's session codes rather than Core's thread codes. */
+function stopError(error: PedelecError): PedelecError {
+  if (error.code === "THREAD_ENDED") return { ...error, code: "SESSION_ENDED" };
+  if (error.code === "THREAD_BUSY") return { ...error, code: "SESSION_BUSY" };
+  return error;
 }
 
 function isAdmissionRejection(error: PedelecError): boolean {

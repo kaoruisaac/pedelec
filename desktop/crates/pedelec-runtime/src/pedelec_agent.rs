@@ -25,6 +25,7 @@ pub const PEDELEC_AGENT_PROTOCOL_VERSION: u32 = 1;
 pub const PEDELEC_AGENT_SERVER_NAME: &str = "pedelec-agent";
 pub const DEFAULT_PEDELEC_AGENT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_PEDELEC_AGENT_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_PEDELEC_AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const FORMAL_TURN_METHODS: &[&str] = &[
@@ -201,6 +202,16 @@ pub struct PedelecAgentSessionAttachment {
 pub enum PedelecAgentTurnStatus {
     Completed,
     Failed,
+    Interrupted,
+}
+
+/// Result of asking for a soft stop. Neither value proves the turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PedelecAgentCancelRequest {
+    /// The server has not accepted this turn yet; ask again.
+    NotReady,
+    /// `turn/cancel` was sent, or the turn is no longer active.
+    Requested,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +327,9 @@ struct SessionMeta {
 struct PendingTurn {
     session_id: String,
     local_turn_id: String,
+    /// A cancel written before `turn/start` is answered could overtake it.
+    admitted: bool,
+    cancel_sent: bool,
 }
 
 #[derive(Debug, Default)]
@@ -443,6 +457,8 @@ impl SessionMappings {
             PendingTurn {
                 session_id: agent_session_id.to_string(),
                 local_turn_id: local_turn_id.to_string(),
+                admitted: false,
+                cancel_sent: false,
             },
         );
         Ok(())
@@ -783,7 +799,20 @@ impl PedelecAgentServerController {
         );
         match result {
             Ok(result) => match parse_turn_start_result(&result, local_turn_id) {
-                Ok(parsed) => Ok(parsed),
+                Ok(parsed) => {
+                    let mut mappings = self
+                        .mappings
+                        .lock()
+                        .expect("Pedelec Agent mappings mutex poisoned");
+                    if let Some(turn) = mappings
+                        .pending_turns
+                        .get_mut(pedelec_thread_id)
+                        .filter(|turn| turn.local_turn_id == local_turn_id)
+                    {
+                        turn.admitted = true;
+                    }
+                    Ok(parsed)
+                }
                 Err(error) => {
                     self.retire();
                     Err(error)
@@ -804,6 +833,51 @@ impl PedelecAgentServerController {
                 self.retire();
                 Err(self.map_request_error("turn/start", error))
             }
+        }
+    }
+
+    /// Sends one `turn/cancel` for a soft stop. The session stays open and the
+    /// shared server keeps running. A rejected or unanswered cancel is left to
+    /// the caller's deadline: only `turn/completed` reports the outcome.
+    pub fn request_cancel(
+        &self,
+        pedelec_thread_id: &str,
+        local_turn_id: &str,
+    ) -> Result<PedelecAgentCancelRequest, PedelecAgentRuntimeError> {
+        self.require_healthy("turn/cancel")?;
+        let agent_session_id = {
+            let mut mappings = self
+                .mappings
+                .lock()
+                .expect("Pedelec Agent mappings mutex poisoned");
+            let Some(turn) = mappings.pending_turns.get_mut(pedelec_thread_id) else {
+                return Ok(PedelecAgentCancelRequest::NotReady);
+            };
+            if turn.local_turn_id != local_turn_id || turn.cancel_sent {
+                return Ok(PedelecAgentCancelRequest::Requested);
+            }
+            if !turn.admitted {
+                return Ok(PedelecAgentCancelRequest::NotReady);
+            }
+            turn.cancel_sent = true;
+            turn.session_id.clone()
+        };
+        match self.transport.request_scoped(
+            pedelec_thread_id,
+            "turn/cancel",
+            json!({
+                "threadId": pedelec_thread_id,
+                "sessionId": agent_session_id,
+                "turnId": local_turn_id,
+            }),
+            self.control_timeout.min(CANCEL_ACK_TIMEOUT),
+        ) {
+            Ok(_)
+            | Err(RuntimeControllerError::Rpc(RpcError::Remote { .. }))
+            | Err(RuntimeControllerError::Rpc(RpcError::RequestTimeout { .. })) => {
+                Ok(PedelecAgentCancelRequest::Requested)
+            }
+            Err(error) => Err(self.map_request_error("turn/cancel", error)),
         }
     }
 
@@ -1438,6 +1512,7 @@ fn decode_formal_turn(
             let status = match params.get("status").and_then(Value::as_str) {
                 Some("completed") => PedelecAgentTurnStatus::Completed,
                 Some("failed") => PedelecAgentTurnStatus::Failed,
+                Some("interrupted") => PedelecAgentTurnStatus::Interrupted,
                 other => {
                     return vec![protocol_event(
                         Some(&pedelec_thread_id),

@@ -1,13 +1,15 @@
 use crate::{record_protocol_traffic, PersistentRuntimeDispatcher};
 use pedelec_core::{
     error_codes, PedelecError, PedelecSettings, PersistentProviderEndIntent,
-    PersistentProviderSessionIntent, PersistentRuntimeOperation, ProviderCode,
-    ProviderRuntimeDiagnostic, ProviderRuntimeEvent, SharedCoreRuntime,
+    PersistentProviderSessionIntent, PersistentProviderStopIntent, PersistentRuntimeOperation,
+    ProviderCode, ProviderRuntimeDiagnostic, ProviderRuntimeEvent, ProviderStopDispatch,
+    SharedCoreRuntime,
 };
 use pedelec_runtime::{
-    PedelecAgentCloseOutcome, PedelecAgentRuntimeError, PedelecAgentRuntimeEvent,
-    PedelecAgentRuntimeLaunchConfig, PedelecAgentServerController, PedelecAgentSessionConfig,
-    PedelecAgentTurnStatus, ProviderRuntimeController, ProviderRuntimeOwner, RuntimeRegistryError,
+    PedelecAgentCancelRequest, PedelecAgentCloseOutcome, PedelecAgentRuntimeError,
+    PedelecAgentRuntimeEvent, PedelecAgentRuntimeLaunchConfig, PedelecAgentServerController,
+    PedelecAgentSessionConfig, PedelecAgentTurnStatus, ProviderRuntimeController,
+    ProviderRuntimeOwner, RuntimeRegistryError,
 };
 use pedelec_shared::paths::path_for_external_use;
 use serde_json::{json, Value};
@@ -440,15 +442,23 @@ impl PedelecAgentRuntimeDispatcher {
                                 controller.process_id(),
                             ))
                         };
-                        if let Ok(mut core) = runtime.lock() {
-                            let _ = core.reduce_provider_runtime_event(
-                                ProviderRuntimeEvent::TurnCompleted {
+                        let event = match error {
+                            Some(error) if status == PedelecAgentTurnStatus::Interrupted => {
+                                ProviderRuntimeEvent::TurnInterrupted {
                                     thread_id: pedelec_thread_id,
                                     provider_turn_id: Some(turn_id),
-                                    success,
                                     error,
-                                },
-                            );
+                                }
+                            }
+                            error => ProviderRuntimeEvent::TurnCompleted {
+                                thread_id: pedelec_thread_id,
+                                provider_turn_id: Some(turn_id),
+                                success,
+                                error,
+                            },
+                        };
+                        if let Ok(mut core) = runtime.lock() {
+                            let _ = core.reduce_provider_runtime_event(event);
                         }
                     }
                     PedelecAgentRuntimeEvent::ProtocolError {
@@ -856,6 +866,41 @@ impl PersistentRuntimeDispatcher for PedelecAgentRuntimeDispatcher {
             PersistentRuntimeOperation::EndSession { .. } => Ok(()),
         }
     }
+
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        let Some(controller) = self.current_controller() else {
+            return Ok(ProviderStopDispatch::NotReady);
+        };
+        match controller.request_cancel(&intent.thread_id, &intent.local_turn_id) {
+            Ok(PedelecAgentCancelRequest::NotReady) => Ok(ProviderStopDispatch::NotReady),
+            Ok(PedelecAgentCancelRequest::Requested) => Ok(ProviderStopDispatch::Requested),
+            Err(error) => Err(map_agent_error(
+                error,
+                Some(&controller),
+                &self.provider,
+                &self.product,
+                &intent.thread_id,
+                intent.provider_session_id.as_deref(),
+                intent.active_provider_turn_id.as_deref(),
+                "stop",
+            )),
+        }
+    }
+
+    /// An unconfirmed cancel may leave a turn running in the shared server,
+    /// so that server goes, as it does for an unconfirmed end.
+    fn abandon_stop(&self, _intent: &PersistentProviderStopIntent, error: &PedelecError) {
+        let Some(controller) = self.current_controller() else {
+            return;
+        };
+        controller.retire_for_protocol_error();
+        if let Ok(mut core) = self.core_runtime.lock() {
+            core.fail_persistent_runtime(self.provider.clone(), error.clone());
+        }
+    }
 }
 
 pub(crate) fn resolve_pedelec_agent_program(
@@ -1044,6 +1089,7 @@ fn turn_status_label(status: PedelecAgentTurnStatus) -> &'static str {
     match status {
         PedelecAgentTurnStatus::Completed => "completed",
         PedelecAgentTurnStatus::Failed => "failed",
+        PedelecAgentTurnStatus::Interrupted => "interrupted",
     }
 }
 
@@ -2415,5 +2461,122 @@ mod tests {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
             target
         }
+    }
+
+    #[cfg(unix)]
+    struct StopFixture {
+        _temp: tempfile::TempDir,
+        runtime: SharedCoreRuntime,
+        owner: ProviderRuntimeOwner,
+        dispatcher: PedelecAgentRuntimeDispatcher,
+        thread_id: String,
+        stdin_log: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl StopFixture {
+        fn running(cancel_mode: &str) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let runtime = test_runtime(temp.path());
+            let owner = ProviderRuntimeOwner::new();
+            let stdin_log = temp.path().join("stdin.jsonl");
+            let dispatcher =
+                test_dispatcher(owner.clone(), Arc::clone(&runtime), temp.path(), &stdin_log)
+                    .with_env_for_test("FAKE_PEDELEC_AGENT_TURN_MODE", "pending")
+                    .with_env_for_test("FAKE_PEDELEC_AGENT_CANCEL_MODE", cancel_mode);
+            let thread_id = create_thread(&runtime, &temp.path().join("workspace"), "guidance");
+            dispatch_prepare(&dispatcher, &runtime, &thread_id);
+            wait_for_status(&runtime, &thread_id, ThreadStatus::Idle);
+            dispatch_turn(&dispatcher, &runtime, &thread_id, "long task");
+            Self {
+                _temp: temp,
+                runtime,
+                owner,
+                dispatcher,
+                thread_id,
+                stdin_log,
+            }
+        }
+
+        fn stop(&self, timeout: Duration) {
+            crate::stop_test_support::request_stop(
+                &self.runtime,
+                Arc::new(self.dispatcher.clone()),
+                &self.thread_id,
+                timeout,
+            );
+        }
+
+        fn method_count(&self, method: &str) -> usize {
+            fs::read_to_string(&self.stdin_log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains(&format!("\"method\":\"{method}\"")))
+                .count()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_cancels_only_the_turn_and_keeps_the_session() {
+        let fixture = StopFixture::running("interrupted");
+        let controller = fixture.dispatcher.current_controller().unwrap();
+        fixture.stop(Duration::from_secs(5));
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+        assert_eq!(
+            crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+            (false, Some(error_codes::TURN_INTERRUPTED.to_string()))
+        );
+        assert_eq!(fixture.method_count("turn/cancel"), 1);
+        assert_eq!(fixture.method_count("session/close"), 0);
+        assert!(controller.is_healthy());
+        assert!(controller.loaded_session_id(&fixture.thread_id).is_some());
+
+        dispatch_turn(
+            &fixture.dispatcher,
+            &fixture.runtime,
+            &fixture.thread_id,
+            "next",
+        );
+        wait_until(Duration::from_secs(5), || {
+            fixture.method_count("turn/start") == 2
+        });
+        assert_eq!(
+            fixture
+                .dispatcher
+                .current_controller()
+                .unwrap()
+                .generation(),
+            controller.generation()
+        );
+        let _ = fixture.owner.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_completion_beats_the_cancel() {
+        let fixture = StopFixture::running("natural");
+        fixture.stop(Duration::from_secs(5));
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+        assert_eq!(
+            crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+            (true, None)
+        );
+        let _ = fixture.owner.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acknowledged_cancel_without_a_terminal_fails_closed() {
+        let fixture = StopFixture::running("no-terminal");
+        let controller = fixture.dispatcher.current_controller().unwrap();
+        fixture.stop(Duration::from_millis(400));
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Error);
+        assert_eq!(
+            crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+            (false, Some(error_codes::TURN_STOP_FAILED.to_string()))
+        );
+        wait_until(Duration::from_secs(5), || !controller.is_healthy());
+        let _ = fixture.owner.shutdown();
     }
 }

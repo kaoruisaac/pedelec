@@ -2308,6 +2308,8 @@ mod tests {
                     operation_id: format!("test-operation-{thread_id}"),
                     kind: PendingProviderOperationKind::UserTurn,
                     started_at: now,
+                    local_turn_id: None,
+                    stop_requested: false,
                 },
             );
         }
@@ -2684,5 +2686,246 @@ mod tests {
             "guidance": "Use get_app_state to read app state. Use update_counter to update the counter.",
             "tools": registry["tools"].clone()
         })
+    }
+
+    #[derive(Debug, Default)]
+    struct ScriptedStopDispatcher {
+        not_ready_answers: Mutex<usize>,
+        stop_error: Option<PedelecError>,
+        stop_calls: Mutex<Vec<pedelec_core::PersistentProviderStopIntent>>,
+        abandoned: Mutex<Vec<String>>,
+    }
+
+    impl PersistentRuntimeDispatcher for ScriptedStopDispatcher {
+        fn dispatch(&self, _operation: PersistentRuntimeOperation) -> Result<(), PedelecError> {
+            Ok(())
+        }
+
+        fn stop_turn(
+            &self,
+            intent: &pedelec_core::PersistentProviderStopIntent,
+        ) -> Result<pedelec_core::ProviderStopDispatch, PedelecError> {
+            self.stop_calls.lock().unwrap().push(intent.clone());
+            if let Some(error) = &self.stop_error {
+                return Err(error.clone());
+            }
+            let mut not_ready = self.not_ready_answers.lock().unwrap();
+            if *not_ready > 0 {
+                *not_ready -= 1;
+                return Ok(pedelec_core::ProviderStopDispatch::NotReady);
+            }
+            Ok(pedelec_core::ProviderStopDispatch::Requested)
+        }
+
+        fn abandon_stop(
+            &self,
+            intent: &pedelec_core::PersistentProviderStopIntent,
+            error: &PedelecError,
+        ) {
+            assert_eq!(intent.thread_id, "thread_stop");
+            self.abandoned.lock().unwrap().push(error.code.clone());
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingDenoDispatcher {
+        cancelled: Mutex<Vec<String>>,
+    }
+
+    impl DenoRuntimeDispatcher for RecordingDenoDispatcher {
+        fn dispatch(&self, intent: DenoExecutionIntent) -> Result<DenoRunOutput, PedelecError> {
+            RejectDenoRuntimeDispatcher.dispatch(intent)
+        }
+
+        fn cancel_thread(&self, thread_id: &str) {
+            self.cancelled.lock().unwrap().push(thread_id.to_string());
+        }
+    }
+
+    fn start_stoppable_turn(temp: &Path) -> Arc<Mutex<CoreRuntime>> {
+        let runtime = Arc::new(Mutex::new(CoreRuntime::new()));
+        insert_thread_with_registry(&runtime, temp, "thread_stop", ThreadStatus::Idle, 1_000);
+        runtime
+            .lock()
+            .unwrap()
+            .begin_send_text_intent(SendTextInput {
+                thread_id: "thread_stop".into(),
+                message: "long".into(),
+                operation_id: Some("operation_stop".into()),
+            })
+            .unwrap();
+        runtime
+    }
+
+    fn stop_with(
+        runtime: &Arc<Mutex<CoreRuntime>>,
+        dispatcher: Arc<ScriptedStopDispatcher>,
+        deno: Arc<RecordingDenoDispatcher>,
+        timeout: Duration,
+    ) -> StopThreadOutput {
+        stop_thread_with_timeout(
+            Arc::clone(runtime),
+            dispatcher,
+            deno,
+            StopThreadInput {
+                thread_id: "thread_stop".into(),
+                expected_operation_id: Some("operation_stop".into()),
+            },
+            timeout,
+        )
+        .unwrap()
+    }
+
+    fn wait_for_stop_status(runtime: &Arc<Mutex<CoreRuntime>>, expected: ThreadStatus) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && runtime.lock().unwrap().thread_status("thread_stop") != Some(expected.clone())
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            runtime.lock().unwrap().thread_status("thread_stop"),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn stop_retries_until_the_turn_is_bound_then_sends_exactly_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = start_stoppable_turn(temp.path());
+        let dispatcher = Arc::new(ScriptedStopDispatcher {
+            not_ready_answers: Mutex::new(3),
+            ..ScriptedStopDispatcher::default()
+        });
+        let deno = Arc::new(RecordingDenoDispatcher::default());
+        let output = stop_with(
+            &runtime,
+            Arc::clone(&dispatcher),
+            Arc::clone(&deno),
+            Duration::from_secs(5),
+        );
+        assert!(!output.no_op);
+        assert_eq!(
+            output.target_operation_id.as_deref(),
+            Some("operation_stop")
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && dispatcher.stop_calls.lock().unwrap().len() < 4 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(dispatcher.stop_calls.lock().unwrap().len(), 4);
+        assert!(deno
+            .cancelled
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|thread_id| thread_id == "thread_stop"));
+        assert!(!deno.cancelled.lock().unwrap().is_empty());
+
+        let local_turn_id = dispatcher.stop_calls.lock().unwrap()[0]
+            .local_turn_id
+            .clone();
+        runtime
+            .lock()
+            .unwrap()
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnInterrupted {
+                thread_id: "thread_stop".into(),
+                provider_turn_id: Some(local_turn_id),
+                error: PedelecError::new(error_codes::PROVIDER_REQUEST_FAILED, "interrupted"),
+            })
+            .unwrap();
+        wait_for_stop_status(&runtime, ThreadStatus::Idle);
+        assert!(dispatcher.abandoned.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_stop_shares_the_first_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = start_stoppable_turn(temp.path());
+        let dispatcher = Arc::new(ScriptedStopDispatcher::default());
+        let deno = Arc::new(RecordingDenoDispatcher::default());
+        for _ in 0..3 {
+            stop_with(
+                &runtime,
+                Arc::clone(&dispatcher),
+                Arc::clone(&deno),
+                Duration::from_secs(5),
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(dispatcher.stop_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stop_without_a_terminal_fails_closed_at_the_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = start_stoppable_turn(temp.path());
+        let dispatcher = Arc::new(ScriptedStopDispatcher::default());
+        stop_with(
+            &runtime,
+            Arc::clone(&dispatcher),
+            Arc::new(RecordingDenoDispatcher::default()),
+            Duration::from_millis(50),
+        );
+        wait_for_stop_status(&runtime, ThreadStatus::Error);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && dispatcher.abandoned.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *dispatcher.abandoned.lock().unwrap(),
+            vec![error_codes::TURN_STOP_FAILED.to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_stop_error_fails_closed_with_that_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = start_stoppable_turn(temp.path());
+        let dispatcher = Arc::new(ScriptedStopDispatcher {
+            stop_error: Some(PedelecError::new(
+                error_codes::PROVIDER_RUNTIME_DISCONNECTED,
+                "gone",
+            )),
+            ..ScriptedStopDispatcher::default()
+        });
+        stop_with(
+            &runtime,
+            Arc::clone(&dispatcher),
+            Arc::new(RecordingDenoDispatcher::default()),
+            Duration::from_secs(5),
+        );
+        wait_for_stop_status(&runtime, ThreadStatus::Error);
+    }
+
+    #[test]
+    fn stop_worker_never_overrides_a_terminal_that_won_the_race() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = start_stoppable_turn(temp.path());
+        let dispatcher = Arc::new(ScriptedStopDispatcher::default());
+        stop_with(
+            &runtime,
+            Arc::clone(&dispatcher),
+            Arc::new(RecordingDenoDispatcher::default()),
+            Duration::from_millis(150),
+        );
+        runtime
+            .lock()
+            .unwrap()
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnCompleted {
+                thread_id: "thread_stop".into(),
+                provider_turn_id: None,
+                success: true,
+                error: None,
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            runtime.lock().unwrap().thread_status("thread_stop"),
+            Some(ThreadStatus::Idle)
+        );
+        assert!(dispatcher.abandoned.lock().unwrap().is_empty());
     }
 }

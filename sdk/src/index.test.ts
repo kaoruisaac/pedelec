@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PEDELEC_EXTENSION_ID } from "./extension-id";
 import {
   Pedelec,
@@ -4417,3 +4417,369 @@ describe("workspace file transfer", () => {
   });
 });
 
+describe("session.stop", () => {
+  let pageWindow: MockWindow;
+
+  beforeEach(() => {
+    pageWindow = installWindowMock();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (globalThis as any).window;
+    delete (globalThis as any).chrome;
+  });
+
+  const interrupted = { code: "TURN_INTERRUPTED", message: "turn was interrupted" };
+
+  function lastStopRequest() {
+    const request = pageWindow.lastSent();
+    expect(request).toMatchObject({ type: "stop_session", sessionId: "thread_1" });
+    return request;
+  }
+
+  async function runningSession(onErrors: unknown[] = []) {
+    const pedelec = new Pedelec();
+    const { session } = await createProviderSession(pedelec, pageWindow);
+    session.onError((error) => onErrors.push(error));
+    const { send, request } = await startTurn(session, pageWindow);
+    return { pedelec, session, send, turnRequest: request };
+  }
+
+  function emitTerminal(request: any, seq: number, success: boolean, error?: unknown) {
+    emitEvent(pageWindow, request, {
+      type: "operation_completed",
+      sessionId: "thread_1",
+      seq,
+      operationKind: "user",
+      success,
+      ...(error ? { error } : {}),
+    });
+  }
+
+  it("resolves after the interrupted terminal and leaves the session reusable", async () => {
+    const errors: unknown[] = [];
+    const { session, send, turnRequest } = await runningSession(errors);
+
+    let stopped = false;
+    const stop = session.stop().then(() => {
+      stopped = true;
+    });
+    const request = lastStopRequest();
+    expect(request.expectedOperationId).toBe(turnRequest.operationId);
+    respondOk(pageWindow, request, { noOp: false, targetOperationId: turnRequest.operationId });
+    await nextTick();
+    expect(stopped).toBe(false);
+    expect(session.getStatus()).toBe("running");
+
+    emitTerminal(turnRequest, 1, false, interrupted);
+    await stop;
+    await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+    expect(session.getStatus()).toBe("idle");
+    expect(errors).toEqual([]);
+
+    const next = session.sendText("continue");
+    const nextRequest = pageWindow.lastSent();
+    expect(nextRequest).toMatchObject({ type: "send_text", sessionId: "thread_1", text: "continue" });
+    respondOk(pageWindow, nextRequest);
+    await nextTick();
+    emitEvent(pageWindow, nextRequest, { type: "operation_completed", sessionId: "thread_1", seq: 2 });
+    await next;
+  });
+
+  it("handles a terminal that overtakes the stop acknowledgement", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    const stop = session.stop();
+    const request = lastStopRequest();
+    emitTerminal(turnRequest, 1, false, interrupted);
+    await nextTick();
+    respondOk(pageWindow, request, { noOp: false, targetOperationId: turnRequest.operationId });
+    await stop;
+    await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+  });
+
+  it("does not surface an unhandled rejection when the caller awaits stop first", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const { session, send, turnRequest } = await runningSession();
+      const stop = session.stop();
+      const request = lastStopRequest();
+      emitTerminal(turnRequest, 1, false, interrupted);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      respondOk(pageWindow, request, { noOp: false, targetOperationId: turnRequest.operationId });
+      await stop;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("waits for the sendText response so the next sendText is not busy", async () => {
+    const pedelec = new Pedelec();
+    const { session } = await createProviderSession(pedelec, pageWindow);
+    const send = session.sendText("hello");
+    const turnRequest = pageWindow.lastSent();
+
+    let stopped = false;
+    const stop = session.stop().then(() => {
+      stopped = true;
+    });
+    const request = lastStopRequest();
+    respondOk(pageWindow, request, { noOp: false, targetOperationId: turnRequest.operationId });
+    emitTerminal(turnRequest, 1, false, interrupted);
+    await nextTick();
+    expect(stopped).toBe(false);
+
+    respondOk(pageWindow, turnRequest);
+    await stop;
+    await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+  });
+
+  it("resolves when the turn finishes on its own first", async () => {
+    const errors: unknown[] = [];
+    const { session, send, turnRequest } = await runningSession(errors);
+    const stop = session.stop();
+    const request = lastStopRequest();
+    emitEvent(pageWindow, turnRequest, { type: "operation_completed", sessionId: "thread_1", seq: 1 });
+    respondOk(pageWindow, request, { noOp: true, targetOperationId: turnRequest.operationId });
+    await stop;
+    await send;
+    expect(session.getStatus()).toBe("idle");
+    expect(errors).toEqual([]);
+  });
+
+  it("is a no-op while idle", async () => {
+    const pedelec = new Pedelec();
+    const { session } = await createProviderSession(pedelec, pageWindow);
+    const stop = session.stop();
+    const request = lastStopRequest();
+    expect(request.expectedOperationId).toBeUndefined();
+    respondOk(pageWindow, request, { noOp: true });
+    await stop;
+    expect(session.getStatus()).toBe("idle");
+  });
+
+  it("shares one request across repeated calls for a turn", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    const first = session.stop();
+    const sent = pageWindow.port.sent.length;
+    const second = session.stop();
+    expect(second).toBe(first);
+    expect(pageWindow.port.sent.length).toBe(sent);
+    respondOk(pageWindow, lastStopRequest(), { noOp: false, targetOperationId: turnRequest.operationId });
+    emitTerminal(turnRequest, 1, false, interrupted);
+    await Promise.all([first, second]);
+    await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+  });
+
+  it("rejects with SESSION_BUSY while only prepare is running", async () => {
+    const pedelec = new Pedelec();
+    const { session } = await createProviderSession(pedelec, pageWindow);
+    const prepare = session.prepare();
+    const prepareRequest = pageWindow.lastSent();
+    const sent = pageWindow.port.sent.length;
+    await expect(session.stop()).rejects.toMatchObject({ code: "SESSION_BUSY" });
+    expect(pageWindow.port.sent.length).toBe(sent);
+    respondOk(pageWindow, prepareRequest);
+    emitEvent(pageWindow, prepareRequest, {
+      type: "operation_completed",
+      sessionId: "thread_1",
+      seq: 1,
+      operationKind: "prepare",
+    });
+    await prepare;
+  });
+
+  it("rejects with SESSION_ENDED once the session ended", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    emitEvent(pageWindow, turnRequest, { type: "ended", sessionId: "thread_1", seq: 1 });
+    await expect(send).rejects.toMatchObject({ code: "SESSION_ENDED" });
+    await expect(session.stop()).rejects.toMatchObject({ code: "SESSION_ENDED" });
+  });
+
+  it("rejects when end wins the race", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    const stop = session.stop();
+    const request = lastStopRequest();
+    respondOk(pageWindow, request, { noOp: false, targetOperationId: turnRequest.operationId });
+    await nextTick();
+    emitEvent(pageWindow, turnRequest, { type: "ended", sessionId: "thread_1", seq: 1 });
+    await expect(stop).rejects.toMatchObject({ code: "SESSION_ENDED" });
+    await expect(send).rejects.toMatchObject({ code: "SESSION_ENDED" });
+  });
+
+  it("maps Core's admission errors to session codes", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    const stop = session.stop();
+    respondError(pageWindow, lastStopRequest(), "THREAD_BUSY");
+    await expect(stop).rejects.toMatchObject({ code: "SESSION_BUSY" });
+    emitEvent(pageWindow, turnRequest, { type: "operation_completed", sessionId: "thread_1", seq: 1 });
+    await send;
+  });
+
+  it("rejects and stays unusable when the stop cannot be confirmed", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    const stop = session.stop();
+    respondOk(pageWindow, lastStopRequest(), { noOp: false, targetOperationId: turnRequest.operationId });
+    await nextTick();
+    emitTerminal(turnRequest, 1, false, { code: "TURN_STOP_FAILED", message: "not confirmed" });
+    await expect(stop).rejects.toMatchObject({ code: "TURN_STOP_FAILED" });
+    await expect(send).rejects.toMatchObject({ code: "TURN_STOP_FAILED" });
+    expect(session.getStatus()).toBe("error");
+  });
+
+  it("does not report a genuine provider failure as a stop", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    const stop = session.stop();
+    respondOk(pageWindow, lastStopRequest(), { noOp: false, targetOperationId: turnRequest.operationId });
+    await nextTick();
+    emitTerminal(turnRequest, 1, false, { code: "PROVIDER_REQUEST_FAILED", message: "boom" });
+    await expect(stop).rejects.toMatchObject({ code: "PROVIDER_REQUEST_FAILED" });
+    await expect(send).rejects.toMatchObject({ code: "PROVIDER_REQUEST_FAILED" });
+    expect(session.getStatus()).toBe("error");
+  });
+
+  it("gives up on its own bounded wait without claiming the session is idle", async () => {
+    const { session, turnRequest } = await runningSession();
+    vi.useFakeTimers();
+    const stop = session.stop();
+    const rejected = expect(stop).rejects.toMatchObject({ code: "TURN_STOP_FAILED" });
+    respondOk(pageWindow, lastStopRequest(), { noOp: false, targetOperationId: turnRequest.operationId });
+    await vi.advanceTimersByTimeAsync(20_001);
+    await rejected;
+    expect(session.getStatus()).toBe("running");
+  });
+
+  it("retries when the stop overtook its own sendText", async () => {
+    const pedelec = new Pedelec();
+    const { session } = await createProviderSession(pedelec, pageWindow);
+    const send = session.sendText("hello");
+    const turnRequest = pageWindow.lastSent();
+    const stop = session.stop();
+    const first = lastStopRequest();
+    respondOk(pageWindow, first, { noOp: true });
+    await nextTick();
+    expect(pageWindow.lastSent()).toBe(first);
+
+    respondOk(pageWindow, turnRequest);
+    await nextTick();
+    const second = lastStopRequest();
+    expect(second).not.toBe(first);
+    respondOk(pageWindow, second, { noOp: false, targetOperationId: turnRequest.operationId });
+    await nextTick();
+    emitTerminal(turnRequest, 1, false, interrupted);
+    await stop;
+    await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+  });
+
+  it("does not submit a tool result that the stop has already cancelled", async () => {
+    const errors: unknown[] = [];
+    const { session, send, turnRequest } = await runningSession(errors);
+    let finishTool: (value: unknown) => void = () => {};
+    session.onTool(() => new Promise((resolve) => {
+      finishTool = resolve;
+    }));
+    emitEvent(pageWindow, turnRequest, {
+      type: "tool_call",
+      sessionId: "thread_1",
+      seq: 1,
+      operationId: turnRequest.operationId,
+      toolRequestId: "tool_1",
+      tool: "get_page",
+      args: {},
+    });
+    await nextTick();
+
+    const stop = session.stop();
+    const request = lastStopRequest();
+    respondOk(pageWindow, request, { noOp: false, targetOperationId: turnRequest.operationId });
+    await nextTick();
+    finishTool({ ok: true });
+    await nextTick();
+    expect(pageWindow.port.sent.some((message: any) => message.type === "submit_tool_result")).toBe(false);
+
+    emitTerminal(turnRequest, 2, false, interrupted);
+    await stop;
+    await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+    expect(errors).toEqual([]);
+  });
+
+  it("settles from a snapshot after a reconnect missed the terminal", async () => {
+    const { session, send, turnRequest } = await runningSession();
+    const stop = session.stop();
+    respondOk(pageWindow, lastStopRequest(), { noOp: false, targetOperationId: turnRequest.operationId });
+    await nextTick();
+    emitSnapshot(pageWindow, turnRequest, {
+      threadId: "thread_1",
+      status: "idle",
+      latestSeq: 9,
+      lastCompletedOperation: {
+        operationId: turnRequest.operationId,
+        operationKind: "user",
+        success: false,
+        error: interrupted,
+        completedAt: new Date().toISOString(),
+      },
+    });
+    await stop;
+    await expect(send).rejects.toMatchObject({ code: "TURN_INTERRUPTED" });
+    expect(session.getStatus()).toBe("idle");
+  });
+
+  it("stops a turn known only from Core, as after a page reload", async () => {
+    const pedelec = new Pedelec();
+    const { session, createRequest } = await createProviderSession(pedelec, pageWindow);
+    emitSnapshot(pageWindow, createRequest, {
+      threadId: "thread_1",
+      status: "running",
+      latestSeq: 3,
+      activeOperation: {
+        operationId: "operation_external",
+        operationKind: "user",
+        startedAt: new Date().toISOString(),
+      },
+    });
+    const stop = session.stop();
+    const request = lastStopRequest();
+    expect(request.expectedOperationId).toBe("operation_external");
+    respondOk(pageWindow, request, { noOp: false, targetOperationId: "operation_external" });
+    await nextTick();
+    pageWindow.emitFromExtension({
+      source: "pedelec-sdk-extension",
+      channelId: createRequest.channelId,
+      type: "operation_completed",
+      sessionId: "thread_1",
+      seq: 4,
+      operationId: "operation_external",
+      operationKind: "user",
+      success: false,
+      error: interrupted,
+    });
+    await stop;
+    expect(session.getStatus()).toBe("idle");
+  });
+
+  it("adopts the turn Core reports when this SDK had none", async () => {
+    const pedelec = new Pedelec();
+    const { session, createRequest } = await createProviderSession(pedelec, pageWindow);
+    const stop = session.stop();
+    respondOk(pageWindow, lastStopRequest(), { noOp: false, targetOperationId: "operation_core" });
+    await nextTick();
+    pageWindow.emitFromExtension({
+      source: "pedelec-sdk-extension",
+      channelId: createRequest.channelId,
+      type: "operation_completed",
+      sessionId: "thread_1",
+      seq: 1,
+      operationId: "operation_core",
+      operationKind: "user",
+      success: false,
+      error: interrupted,
+    });
+    await stop;
+  });
+});

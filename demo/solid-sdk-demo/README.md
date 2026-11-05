@@ -9,7 +9,7 @@ It demonstrates:
 - SDK initialization and extension diagnostics
 - `createSession`, `resumeSession`, same-handle session resume, and explicit `prepare()` before the first user turn
 - multiple independent sessions
-- `sendText`, completed chat messages, streaming chat deltas, session errors, and ended sessions
+- `sendText`, `session.stop()` for interrupting the current turn without ending the session, completed chat messages, streaming chat deltas, session errors, and ended sessions
 - frontend tool handlers and tool result/error display
 - per-session transcript, tool call log, error log, and debug event log
 - the managed `Pedelec.createSession()` flow and explicit `PedelecWorkspace.createSession()` flow
@@ -61,6 +61,12 @@ The page registers these frontend tools:
 - `throw_error`: intentionally throws to demonstrate tool handler errors
 
 Unknown tools return a structured `TOOL_HANDLER_NOT_FOUND` result.
+
+## Stop demo
+
+Use **Stop** beside **Send** while the active session is running or waiting for a tool. The button is disabled when there is no active turn or when preparation/resumption is in progress, and displays **Stopping...** during the request.
+
+Stop interrupts the current turn without ending the session. After successful confirmation, the session can accept another message. Expected `TURN_INTERRUPTED` responses are recorded in the event log rather than as errors; stop failures are shown in Errors.
 
 ## Workspace flows
 

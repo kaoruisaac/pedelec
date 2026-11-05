@@ -3,14 +3,15 @@ use pedelec_core::{
     build_persistent_prepare_prompt, build_persistent_user_prompt_with_bootstrap, error_codes,
     pedelec_host_context_from_persistent_instructions, ActiveProviderArtifactOperation,
     AntigravityReasoningEffort as CoreAntigravityReasoningEffort, PedelecError,
-    PersistentProviderEndIntent, PersistentProviderSessionIntent, PersistentRuntimeOperation,
-    ProviderArtifactInput, ProviderArtifactKind, ProviderArtifactPayload, ProviderArtifactSource,
-    ProviderCode, ProviderRuntimeDiagnostic, ProviderRuntimeEvent, SharedCoreRuntime,
+    PersistentProviderEndIntent, PersistentProviderSessionIntent, PersistentProviderStopIntent,
+    PersistentRuntimeOperation, ProviderArtifactInput, ProviderArtifactKind,
+    ProviderArtifactPayload, ProviderArtifactSource, ProviderCode, ProviderRuntimeDiagnostic,
+    ProviderRuntimeEvent, ProviderStopDispatch, SharedCoreRuntime,
 };
 use pedelec_runtime::{
     AntigravityReasoningEffort, AntigravityRuntimeError, AntigravityRuntimeEvent,
-    AntigravityRuntimeLaunchConfig, AntigravityStreamController, ProviderRuntimeController,
-    ProviderRuntimeOwner, RuntimeRegistryError,
+    AntigravityRuntimeLaunchConfig, AntigravityStopOutcome, AntigravityStreamController,
+    ProviderRuntimeController, ProviderRuntimeOwner, RuntimeRegistryError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -506,6 +507,7 @@ impl AntigravityRuntimeDispatcher {
                     event,
                     AntigravityRuntimeEvent::ProtocolError { .. }
                         | AntigravityRuntimeEvent::Disconnected { .. }
+                        | AntigravityRuntimeEvent::TurnInterrupted { .. }
                 );
                 handle_runtime_event(&runtime, &controller, &thread_id, event);
                 if terminal {
@@ -669,6 +671,34 @@ impl PersistentRuntimeDispatcher for AntigravityRuntimeDispatcher {
                 Ok(())
             }
             PersistentRuntimeOperation::EndSession { .. } => unreachable!(),
+        }
+    }
+
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        let Some(controller) = self.current_controller(&intent.thread_id) else {
+            return Ok(ProviderStopDispatch::NotReady);
+        };
+        match controller.stop_turn(&intent.local_turn_id) {
+            Ok(AntigravityStopOutcome::NotReady) => Ok(ProviderStopDispatch::NotReady),
+            Ok(AntigravityStopOutcome::Stopped | AntigravityStopOutcome::AlreadyFinished) => {
+                Ok(ProviderStopDispatch::Requested)
+            }
+            Err(error) => Err(controller_error(
+                error,
+                Some(&controller),
+                &intent.thread_id,
+                Some(&intent.local_turn_id),
+                "stop",
+            )),
+        }
+    }
+
+    fn abandon_stop(&self, intent: &PersistentProviderStopIntent, _error: &PedelecError) {
+        if let Some(controller) = self.current_controller(&intent.thread_id) {
+            controller.retire_after_failed_stop();
         }
     }
 
@@ -1114,6 +1144,46 @@ fn handle_runtime_event(
                 });
             }
         }
+        AntigravityRuntimeEvent::TurnInterrupted {
+            local_turn_id,
+            status,
+            conversation_id,
+        } => {
+            record_diagnostic(
+                runtime,
+                ProviderRuntimeDiagnostic::ProviderRuntimeTurnCompleted {
+                    provider: ProviderCode::Antigravity,
+                    runtime_generation: controller.generation(),
+                    process_id: controller.process_id(),
+                    thread_id: thread_id.to_string(),
+                    provider_thread_id: conversation_id.clone().unwrap_or_default(),
+                    provider_turn_id: Some(local_turn_id.clone()),
+                    status: status.clone(),
+                },
+            );
+            let error = PedelecError::with_details(
+                error_codes::PROVIDER_REQUEST_FAILED,
+                "Antigravity turn was interrupted",
+                json!({
+                    "provider": "antigravity",
+                    "operation": "turn",
+                    "stage": "interrupted",
+                    "threadId": thread_id,
+                    "providerSessionId": conversation_id,
+                    "providerTurnId": local_turn_id,
+                    "runtimeGeneration": controller.generation(),
+                    "processId": controller.process_id(),
+                    "status": status,
+                }),
+            );
+            if let Ok(mut core) = runtime.lock() {
+                let _ = core.reduce_provider_runtime_event(ProviderRuntimeEvent::TurnInterrupted {
+                    thread_id: thread_id.to_string(),
+                    provider_turn_id: Some(local_turn_id),
+                    error,
+                });
+            }
+        }
         AntigravityRuntimeEvent::Stderr { text } => record_diagnostic(
             runtime,
             ProviderRuntimeDiagnostic::ProviderRuntimeStderr {
@@ -1227,6 +1297,7 @@ fn controller_error(
         AntigravityRuntimeError::Busy | AntigravityRuntimeError::ShuttingDown => {
             error_codes::PROVIDER_PROTOCOL_ERROR
         }
+        AntigravityRuntimeError::StopUnconfirmed(_) => error_codes::TURN_STOP_FAILED,
     };
     let mut details = json!({
         "provider": "antigravity",
@@ -2335,5 +2406,150 @@ mod tests {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
             target
         }
+    }
+
+    #[cfg(unix)]
+    struct StopFixture {
+        _temp: tempfile::TempDir,
+        runtime: SharedCoreRuntime,
+        owner: ProviderRuntimeOwner,
+        dispatcher: AntigravityRuntimeDispatcher,
+        thread_id: String,
+        start_log: PathBuf,
+        tool_pid_file: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl StopFixture {
+        fn running(message: &str) -> Self {
+            let temp = tempdir().unwrap();
+            let runtime = test_runtime(temp.path());
+            let owner = ProviderRuntimeOwner::new();
+            let stdin_log = temp.path().join("stdin.jsonl");
+            let start_log = temp.path().join("starts.log");
+            let tool_pid_file = temp.path().join("tool.pid");
+            let dispatcher = test_dispatcher(
+                owner.clone(),
+                Arc::clone(&runtime),
+                temp.path(),
+                &stdin_log,
+                &start_log,
+            )
+            .with_env_for_test("FAKE_AGY_TOOL_PID_FILE", tool_pid_file.as_os_str());
+            let thread_id = create_thread(&runtime, &temp.path().join("workspace"), "guidance");
+            dispatch_prepare(&dispatcher, &runtime, &thread_id);
+            wait_for_status(&runtime, &thread_id, ThreadStatus::Idle);
+            dispatch_turn(&dispatcher, &runtime, &thread_id, message);
+            wait_until(Duration::from_secs(5), || tool_pid_file.exists());
+            Self {
+                _temp: temp,
+                runtime,
+                owner,
+                dispatcher,
+                thread_id,
+                start_log,
+                tool_pid_file,
+            }
+        }
+
+        fn stop(&self) {
+            crate::stop_test_support::request_stop(
+                &self.runtime,
+                Arc::new(self.dispatcher.clone()),
+                &self.thread_id,
+                Duration::from_secs(15),
+            );
+        }
+
+        fn tool_is_running(&self) -> bool {
+            let pid = fs::read_to_string(&self.tool_pid_file).unwrap();
+            let output = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_the_tool_tree_and_resumes_the_same_conversation() {
+        // Provider result, plain exit, and a process that ignores SIGINT.
+        for marker in ["STOP_RESULT", "STOP_EXIT", "STOP_IGNORE"] {
+            let fixture = StopFixture::running(marker);
+            assert!(fixture.tool_is_running());
+            let conversation = provider_session_id(&fixture.runtime, &fixture.thread_id).unwrap();
+            fixture.stop();
+            wait_until(Duration::from_secs(10), || {
+                fixture
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .thread_status(&fixture.thread_id)
+                    == Some(ThreadStatus::Idle)
+            });
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (false, Some(error_codes::TURN_INTERRUPTED.to_string())),
+                "{marker}"
+            );
+            assert!(!fixture.tool_is_running(), "{marker} left a live tool");
+
+            dispatch_turn(
+                &fixture.dispatcher,
+                &fixture.runtime,
+                &fixture.thread_id,
+                "next",
+            );
+            wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (true, None)
+            );
+            let starts = fs::read_to_string(&fixture.start_log).unwrap();
+            let lines = starts.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), 2, "{starts}");
+            assert!(
+                lines[1].contains(&format!("--conversation {conversation}")),
+                "{starts}"
+            );
+            let _ = fixture.owner.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_completion_beats_the_interrupt_and_keeps_the_conversation() {
+        let fixture = StopFixture::running("STOP_NATURAL");
+        let conversation = provider_session_id(&fixture.runtime, &fixture.thread_id);
+        fixture.stop();
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+        assert_eq!(
+            crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+            (true, None)
+        );
+        assert_eq!(
+            provider_session_id(&fixture.runtime, &fixture.thread_id),
+            conversation
+        );
+        let _ = fixture.owner.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn end_kills_the_tool_tree_of_a_running_turn() {
+        let fixture = StopFixture::running("STOP_RESULT");
+        let end = fixture
+            .runtime
+            .lock()
+            .unwrap()
+            .begin_end_thread(EndThreadInput {
+                thread_id: fixture.thread_id.clone(),
+            })
+            .unwrap();
+        fixture.dispatcher.dispatch(end.execution).unwrap();
+        wait_until(Duration::from_secs(5), || !fixture.tool_is_running());
+        let _ = fixture.owner.shutdown();
     }
 }

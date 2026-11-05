@@ -116,6 +116,45 @@ SDK 不 trim，也不強制 non-empty；composer 應自行 validate。
 
 常見 errors：`SESSION_BUSY`、`SESSION_ENDED`、`SEND_TEXT_FAILED`、`SESSION_ERROR` 與 transport/provider error。
 
+## `stop()`
+
+```ts
+stop(): Promise<void>
+```
+
+停止正在執行的 user turn，但不結束 session。Stop 不等於 `end()`：session ID、Provider conversation、Workspace、tools 與 Skills 都維持有效，同一個 handle 可以繼續送下一個 turn。
+
+```ts
+const running = session.sendText("Run the long task.");
+
+await session.stop();
+await running.catch((error) => {
+  if (error.code !== "TURN_INTERRUPTED") throw error;
+});
+
+await session.sendText("Continue from here.");
+```
+
+`stop()` 要等 Provider 確認停止、session 回到 `idle` 才 resolve，請求被接受時不會 resolve。最多等待 20 秒。
+
+| 呼叫 `stop()` 時 | `stop()` | 該 turn 的 `sendText()` | 最終狀態 |
+| --- | --- | --- | --- |
+| Session 為 `idle` | Resolve，不會對 Provider 下任何指令 | 無 | `idle` |
+| Turn 正在執行或等待 tool | 確認後 resolve | Reject `TURN_INTERRUPTED` | `idle` |
+| Turn 在 stop 生效前自然完成 | Resolve | 正常 resolve | `idle` |
+| 只有 `prepare()` 正在執行 | Reject `SESSION_BUSY` | 無 | 不變 |
+| Session 已結束，或 `end()` 進行中或搶先完成 | Reject `SESSION_ENDED` | 以結束原因 reject | `ended` |
+| Provider 因無關原因失敗 | 以該錯誤 reject | 以該錯誤 reject | `error` |
+| 無法確認已停止 | Reject，通常為 `TURN_STOP_FAILED` | 以相同錯誤 reject | `error` |
+
+正常 stop 不會觸發 `onError()`。同一個 turn 重複呼叫會共用同一次 stop。
+
+Stop 不會 rollback。已寫入的檔案與已完成的外部請求都會保留，重試前請先核對應用狀態。Stop 確認後不會再啟動新的 tool，該 turn 也不會留下仍在執行的 process。
+
+無法確認已停止時，turn 可能仍在執行，因此 session 會回報 `error` 且不再接受新 turn。請呼叫 `end()` 並建立新的 session。如果 Provider 共用 runtime process，Pedelec 也可能退役該 process，連帶讓同一 process 上的其他 session 失敗。
+
+常見 errors：`SESSION_BUSY`、`SESSION_ENDED`、`TURN_STOP_FAILED`、`STOP_SESSION_FAILED` 與 transport/provider error。
+
 ## `uploadAsset()`
 
 ```ts

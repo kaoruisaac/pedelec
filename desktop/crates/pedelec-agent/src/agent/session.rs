@@ -2,6 +2,7 @@ use super::backend::{
     InferenceBackend, InferenceEvent, InferenceEventSink, InferenceMessage, InferenceRequest,
     InferenceResult, ModelCapabilities,
 };
+use super::cancellation::{TurnCancellation, TURN_INTERRUPTED};
 use super::config::{AgentSessionConfig, PedelecAgentServerConfig, ToolHostConfig};
 use super::conversation::{
     ActiveTurn, CommittedTurnRecord, ConversationMessage, InferenceAttachment, NormalizedToolCall,
@@ -16,7 +17,7 @@ use super::store::{
     SessionStore,
 };
 use super::tavily::{TavilyClient, TavilyRoundWrapper};
-use super::tools::{agent_tool_definitions, execute_tool_with_tavily, AgentToolDefinition};
+use super::tools::{agent_tool_definitions, execute_tool_cancellable, AgentToolDefinition};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,6 +206,19 @@ impl AgentSession {
         user_message: impl Into<String>,
         sink: &mut dyn AgentTurnSink,
     ) -> Result<TurnResult, AgentError> {
+        self.run_turn_cancellable(turn_id, user_message, sink, &TurnCancellation::default())
+    }
+
+    /// Runs a turn that `cancel` can interrupt. An interrupted turn fails with
+    /// `TURN_INTERRUPTED` and is discarded whole: nothing from it reaches the
+    /// committed history, and the session stays ready for the next turn.
+    pub fn run_turn_cancellable(
+        &mut self,
+        turn_id: impl Into<String>,
+        user_message: impl Into<String>,
+        sink: &mut dyn AgentTurnSink,
+        cancel: &TurnCancellation,
+    ) -> Result<TurnResult, AgentError> {
         let turn_id = turn_id.into();
         let user_message = user_message.into();
         self.ensure_open()?;
@@ -245,7 +259,7 @@ impl AgentSession {
             turn_id,
             ConversationMessage::user(user_message),
         ));
-        match self.run_turn_inner(sink) {
+        match self.run_turn_inner(sink, cancel) {
             Ok(result) => Ok(result),
             Err(err) => {
                 self.discard_active_turn();
@@ -254,12 +268,20 @@ impl AgentSession {
         }
     }
 
-    fn run_turn_inner(&mut self, sink: &mut dyn AgentTurnSink) -> Result<TurnResult, AgentError> {
+    fn run_turn_inner(
+        &mut self,
+        sink: &mut dyn AgentTurnSink,
+        cancel: &TurnCancellation,
+    ) -> Result<TurnResult, AgentError> {
         loop {
             self.ensure_live()?;
+            cancel.check()?;
             let request = self.build_inference_request()?;
             let mut delta_sink = DeltaForwarder { inner: sink };
-            let output = self.backend.infer(request, &mut delta_sink)?;
+            let output = self
+                .backend
+                .infer_cancellable(request, &mut delta_sink, cancel)?;
+            cancel.check()?;
             self.lifecycle.admit_inference_result()?;
             self.record_round_usage(&output, sink)?;
             if let Some(active) = self.active_turn.as_mut() {
@@ -274,7 +296,7 @@ impl AgentSession {
 
             if tool_calls.is_empty() {
                 let text = output.text.unwrap_or_default();
-                return self.commit_active_turn(text);
+                return self.commit_active_turn(text, cancel);
             }
 
             let round = self
@@ -288,7 +310,7 @@ impl AgentSession {
                     "The agent exceeded max tool rounds.",
                 ));
             }
-            self.execute_tool_calls(&tool_calls, sink)?;
+            self.execute_tool_calls(&tool_calls, sink, cancel)?;
             if let Some(active) = self.active_turn.as_mut() {
                 active.current_tool_round += 1;
             }
@@ -346,9 +368,10 @@ impl AgentSession {
         &mut self,
         calls: &[NormalizedToolCall],
         sink: &mut dyn AgentTurnSink,
+        cancel: &TurnCancellation,
     ) -> Result<(), AgentError> {
         let tavily = self.tavily.take();
-        let result = self.execute_tool_calls_inner(calls, sink, tavily.as_ref());
+        let result = self.execute_tool_calls_inner(calls, sink, tavily.as_ref(), cancel);
         self.tavily = tavily;
         result
     }
@@ -358,10 +381,12 @@ impl AgentSession {
         calls: &[NormalizedToolCall],
         sink: &mut dyn AgentTurnSink,
         tavily: Option<&TavilyClient>,
+        cancel: &TurnCancellation,
     ) -> Result<(), AgentError> {
         let mut tavily_round = tavily.map(TavilyRoundWrapper::new);
         let mut images_in_round = 0;
         for call in calls {
+            cancel.check()?;
             self.lifecycle.admit_tool()?;
             #[cfg(test)]
             if let Some(hook) = &self.tool_start_hook {
@@ -387,13 +412,14 @@ impl AgentSession {
             }
 
             let session_id = self.session_id().to_string();
-            match execute_tool_with_tavily(
+            match execute_tool_cancellable(
                 &call.name,
                 &call.arguments,
                 &session_id,
                 &self.sandbox,
                 &self.tool_host,
                 tavily_round.as_mut(),
+                cancel,
             ) {
                 Ok(result) => {
                     let content = result.content.clone();
@@ -413,6 +439,7 @@ impl AgentSession {
                         result.attachments,
                     )?;
                 }
+                Err(error) if error.code == TURN_INTERRUPTED => return Err(error),
                 Err(error) => self.record_tool_error(call, error, sink)?,
             }
         }
@@ -443,8 +470,13 @@ impl AgentSession {
         )
     }
 
-    fn commit_active_turn(&mut self, text: String) -> Result<TurnResult, AgentError> {
+    fn commit_active_turn(
+        &mut self,
+        text: String,
+        cancel: &TurnCancellation,
+    ) -> Result<TurnResult, AgentError> {
         self.ensure_live()?;
+        cancel.begin_commit()?;
         let _permit = self.lifecycle.begin_commit()?;
         let active = self
             .active_turn
@@ -1233,5 +1265,95 @@ mod tests {
             .run_turn("turn-1", "hello", &mut IgnoringTurnSink)
             .unwrap_err();
         assert_eq!(err.code, "SESSION_CLOSED");
+    }
+
+    #[test]
+    fn cancel_between_tools_discards_the_turn_and_keeps_the_session_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), "a").unwrap();
+        let backend = ScriptedBackend::new(
+            ModelCapabilities {
+                tools: true,
+                vision: false,
+            },
+            vec![
+                ScriptedStep {
+                    deltas: Vec::new(),
+                    result: Ok(InferenceResult {
+                        text: None,
+                        tool_calls: vec![
+                            NormalizedToolCall::new(
+                                "",
+                                "fs.read_text_file",
+                                serde_json::json!({ "path": "a.txt" }),
+                            ),
+                            NormalizedToolCall::new(
+                                "",
+                                "fs.read_text_file",
+                                serde_json::json!({ "path": "a.txt" }),
+                            ),
+                        ],
+                        usage: None,
+                        finish_reason: None,
+                    }),
+                    on_infer: None,
+                },
+                terminal("next answer", InferenceUsage::default()),
+            ],
+        );
+        let mut session = open_session(&temp, backend, None);
+        let cancel = Arc::new(TurnCancellation::default());
+        let started_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let cancel = Arc::clone(&cancel);
+            let started_tools = Arc::clone(&started_tools);
+            session.set_tool_start_hook(Some(Arc::new(move || {
+                started_tools.fetch_add(1, Ordering::SeqCst);
+                cancel.cancel();
+            })));
+        }
+        let error = session
+            .run_turn_cancellable("turn-1", "hello", &mut IgnoringTurnSink, &cancel)
+            .unwrap_err();
+        assert_eq!(error.code, "TURN_INTERRUPTED");
+        assert_eq!(started_tools.load(Ordering::SeqCst), 1);
+        assert!(session.committed_messages().is_empty());
+        assert!(!session.has_committed_turn("turn-1"));
+
+        session.set_tool_start_hook(None);
+        let next = session
+            .run_turn("turn-2", "again", &mut IgnoringTurnSink)
+            .unwrap();
+        assert_eq!(next.text, "next answer");
+        assert!(session.has_committed_turn("turn-2"));
+    }
+
+    #[test]
+    fn cancel_during_inference_skips_tools_and_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = ScriptedBackend::new(
+            ModelCapabilities {
+                tools: true,
+                vision: false,
+            },
+            vec![terminal("late answer", InferenceUsage::default())],
+        );
+        let mut session = open_session(
+            &temp,
+            Arc::clone(&backend) as Arc<dyn InferenceBackend>,
+            None,
+        );
+        let cancel = Arc::new(TurnCancellation::default());
+        {
+            let cancel = Arc::clone(&cancel);
+            backend.steps.lock().unwrap()[0].on_infer = Some(Arc::new(move || {
+                cancel.cancel();
+            }));
+        }
+        let error = session
+            .run_turn_cancellable("turn-1", "hello", &mut IgnoringTurnSink, &cancel)
+            .unwrap_err();
+        assert_eq!(error.code, "TURN_INTERRUPTED");
+        assert!(session.committed_messages().is_empty());
     }
 }

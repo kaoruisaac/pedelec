@@ -45,6 +45,49 @@ while IFS= read -r line; do
       ;;
   esac
 
+  case "$line" in
+    *STOP_*)
+      printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}'
+      while IFS= read -r control; do
+        if [ -n "${FAKE_CLAUDE_LOG:-}" ]; then
+          printf '%s\n' "$control" >> "$FAKE_CLAUDE_LOG"
+        fi
+        case "$control" in
+          *control_request*) break ;;
+        esac
+      done
+      request_id=$(printf '%s' "$control" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      ack=$(printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}' "$request_id")
+      interrupted=$(printf '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"%s"}' "$emit_session")
+      case "$line" in
+        *STOP_TERMINAL_FIRST*)
+          printf '%s\n%s\n' "$interrupted" "$ack"
+          ;;
+        *STOP_ABORTED_TOOLS*)
+          printf '%s\n' "$ack"
+          printf '{"type":"result","subtype":"error","is_error":true,"terminal_reason":"aborted_tools","session_id":"%s"}\n' "$emit_session"
+          ;;
+        *STOP_NO_TERMINAL*)
+          printf '%s\n' "$ack"
+          while IFS= read -r ignored; do :; done
+          exit 0
+          ;;
+        *STOP_REAL_ERROR*)
+          printf '%s\n' "$ack"
+          printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 500","session_id":"%s"}\n' "$emit_session"
+          ;;
+        *STOP_NATURAL*)
+          printf '%s\n' "$ack"
+          printf '{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","session_id":"%s","result":"done"}\n' "$emit_session"
+          ;;
+        *)
+          printf '%s\n%s\n' "$ack" "$interrupted"
+          ;;
+      esac
+      continue
+      ;;
+  esac
+
   thinking_only=0
   nested_text=0
   multi_text=0

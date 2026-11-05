@@ -62,6 +62,14 @@ pub struct TurnStartParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TurnCancelParams {
+    pub thread_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionCloseParams {
     pub thread_id: String,
     pub session_id: String,
@@ -245,6 +253,12 @@ pub fn assistant_message_params(
 pub fn completed_success_params(thread_id: &str, session_id: &str, turn_id: &str) -> Value {
     let mut params = turn_identity(thread_id, session_id, turn_id);
     params["status"] = Value::String("completed".into());
+    params
+}
+
+pub fn completed_interrupted_params(thread_id: &str, session_id: &str, turn_id: &str) -> Value {
+    let mut params = turn_identity(thread_id, session_id, turn_id);
+    params["status"] = Value::String("interrupted".into());
     params
 }
 

@@ -2681,6 +2681,19 @@ function createBackground(runtimeChrome, options = {}) {
         return;
       }
 
+      if (message.type === "stop_session") {
+        await ensureThreadSubscriptionHealthy(message.sessionId, context);
+        const result = await sendSdkNativeRequest(context, "stop_thread", {
+          threadId: message.sessionId,
+          ...(message.expectedOperationId ? { expectedOperationId: message.expectedOperationId } : {}),
+        });
+        postSdkResponse(port, channelId, requestId, true, {
+          noOp: result?.noOp === true,
+          ...(result?.targetOperationId ? { targetOperationId: result.targetOperationId } : {}),
+        });
+        return;
+      }
+
       if (message.type === "end_session") {
         await withNativeOperation(async () => {
           await sendSdkNativeRequest(context, "end_thread", { threadId: message.sessionId });

@@ -135,6 +135,9 @@ Provider-specific errors can describe authentication, executable startup, model 
 | --- | --- | --- | --- |
 | `SESSION_BUSY` | Session already has an active prepare/turn | Wait until `idle`; prevent duplicate submit | Yes after idle |
 | `SESSION_ENDED` | Session can no longer accept work | Create or resume another valid session | Not on this handle |
+| `TURN_INTERRUPTED` | `session.stop()` stopped this turn; the session is `idle` and reusable | Treat as an expected outcome, not a failure | Yes, with a new turn |
+| `TURN_STOP_FAILED` | A stop could not be confirmed, so the turn may still be running | Reconcile side effects, call `end()`, and create a new session | Not on this session |
+| `STOP_SESSION_FAILED` | The stop request failed without a more specific code | Check `session.getStatus()` before deciding; the turn may still be running | After checking status |
 | `THREAD_NOT_FOUND` | Core no longer has the requested session ID | Remove stale persistence or create another session | Not with the same missing ID |
 | `SESSION_ERROR` | Runtime reported error state | Show failure; inspect provider/runtime detail | Usually create/recover deliberately |
 | `PREPARE_FAILED` | SDK fallback code for failed preparation request | Continue normal send path if appropriate | Preparation can be retried deliberately |

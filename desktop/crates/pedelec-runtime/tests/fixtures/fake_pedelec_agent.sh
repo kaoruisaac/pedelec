@@ -4,6 +4,7 @@ init_mode=${FAKE_PEDELEC_AGENT_INIT_MODE:-ok}
 open_mode=${FAKE_PEDELEC_AGENT_OPEN_MODE:-ok}
 turn_mode=${FAKE_PEDELEC_AGENT_TURN_MODE:-ok}
 close_mode=${FAKE_PEDELEC_AGENT_CLOSE_MODE:-ok}
+cancel_mode=${FAKE_PEDELEC_AGENT_CANCEL_MODE:-interrupted}
 provider=${FAKE_PEDELEC_AGENT_PROVIDER:-ollama}
 server_name=${FAKE_PEDELEC_AGENT_SERVER_NAME:-pedelec-agent}
 pending_thread=
@@ -113,6 +114,18 @@ while IFS= read -r line; do
       if [ "$turn_mode" = "already-started" ]; then already_started=true; fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"turnId":"%s","accepted":true,"alreadyStarted":%s}}\n' \
         "$id" "$(json_escape "$turn_id")" "$already_started"
+      ;;
+    turn/cancel)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turnId":"%s","accepted":true,"alreadyFinished":false}}\n' "$id" "$(json_escape "$pending_turn")"
+      if [ "$cancel_mode" != "no-terminal" ] && [ -n "$pending_turn" ]; then
+        status=interrupted
+        if [ "$cancel_mode" = "natural" ]; then status=completed; fi
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"%s","sessionId":"%s","turnId":"%s","status":"%s"}}\n' \
+          "$(json_escape "$pending_thread")" "$(json_escape "$pending_session")" "$(json_escape "$pending_turn")" "$status"
+        pending_thread=
+        pending_session=
+        pending_turn=
+      fi
       ;;
     session/close)
       if [ "$close_mode" = "timeout" ]; then

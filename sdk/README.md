@@ -248,6 +248,23 @@ webMcpBinding.dispose();
 
 A handler shared by Session and WebMCP should depend only on `args` and ordinary application or browser state. WebMCP execution does not receive a Pedelec `ToolCallContext`.
 
+## Stop a running turn
+
+```ts
+const running = session.sendText("Run the long task.");
+
+await session.stop();
+await running.catch((error) => {
+  if (error.code !== "TURN_INTERRUPTED") throw error;
+});
+
+await session.sendText("Continue from here.");
+```
+
+`session.stop()` interrupts the running user turn and keeps the session, provider conversation, Workspace, and tools. It is not `end()`. It resolves only after the provider confirms the stop and the session is `idle`, and a normal stop does not trigger `onError()`. Finished side effects are not rolled back.
+
+`stop()` is a no-op when the session is idle, and it also resolves if the turn finishes on its own first. It rejects with `SESSION_BUSY` while only `prepare()` is running and with `SESSION_ENDED` once the session has ended. If the stop cannot be confirmed, it rejects and the session stays in `error`, because the turn may still be running: call `end()` and create a new session.
+
 ## End and resume a session
 
 ```ts

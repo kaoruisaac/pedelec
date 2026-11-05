@@ -2,6 +2,7 @@ use super::backend::{
     InferenceBackend, InferenceEvent, InferenceEventSink, InferenceMessage, InferenceRequest,
     InferenceResult, InferenceUsage, ModelCapabilities,
 };
+use super::cancellation::{interrupted_error, TurnCancellation};
 use super::config::PedelecAgentServerConfig;
 use super::conversation::NormalizedToolCall;
 use super::error::AgentError;
@@ -9,15 +10,21 @@ use super::tools::AgentToolDefinition;
 use base64::Engine;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
+
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub struct OllamaBackend {
     base_url: String,
     api_key: String,
     timeout_ms: u64,
     client: reqwest::blocking::Client,
+    /// Chat uses the async client: a blocking read cannot be aborted from
+    /// another thread, and dropping an async request closes the connection.
+    stream_client: reqwest::Client,
+    stream_runtime: tokio::runtime::Runtime,
     capability_cache: Mutex<HashMap<String, ModelCapabilities>>,
 }
 
@@ -33,13 +40,96 @@ impl OllamaBackend {
                     serde_json::json!({ "error": err.to_string() }),
                 )
             })?;
+        let stream_client = reqwest::Client::builder().build().map_err(|err| {
+            AgentError::with_details(
+                "OLLAMA_REQUEST_FAILED",
+                "Failed to create Ollama HTTP client",
+                serde_json::json!({ "error": err.to_string() }),
+            )
+        })?;
+        let stream_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|err| {
+                AgentError::with_details(
+                    "OLLAMA_REQUEST_FAILED",
+                    "Failed to create Ollama HTTP runtime",
+                    serde_json::json!({ "error": err.to_string() }),
+                )
+            })?;
         Ok(Self {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             api_key: config.api_key.clone(),
             timeout_ms: config.timeout_ms,
             client,
+            stream_client,
+            stream_runtime,
             capability_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Each wait is individually bounded by `timeout_ms`, as the blocking
+    /// client bounded each read, so a long stream is not cut off. Returning
+    /// on cancel drops the in-flight request, which closes the connection.
+    async fn stream_chat(
+        &self,
+        body: String,
+        sink: &mut dyn InferenceEventSink,
+        cancel: &TurnCancellation,
+    ) -> Result<InferenceResult, AgentError> {
+        let send = self
+            .stream_client
+            .post(format!("{}/api/chat", self.base_url))
+            .bearer_auth(&self.api_key)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send();
+        let mut response = self
+            .bounded(cancel, send)
+            .await?
+            .map_err(|err| map_transport_error(err, self.timeout_ms))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = self
+                .bounded(cancel, response.text())
+                .await?
+                .unwrap_or_default();
+            return Err(ollama_http_status_error(status.as_u16(), &text));
+        }
+
+        let mut stream = OllamaStreamState::default();
+        let mut pending = Vec::new();
+        loop {
+            let chunk = self
+                .bounded(cancel, response.chunk())
+                .await?
+                .map_err(ollama_stream_read_error)?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                stream.apply_line(&line, sink)?;
+            }
+        }
+        stream.apply_line(&pending, sink)?;
+        stream.finish()
+    }
+
+    async fn bounded<F: Future>(
+        &self,
+        cancel: &TurnCancellation,
+        future: F,
+    ) -> Result<F::Output, AgentError> {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel) => Err(interrupted_error()),
+            result = tokio::time::timeout(Duration::from_millis(self.timeout_ms), future) => {
+                result.map_err(|_| ollama_timeout_error(self.timeout_ms))
+            }
+        }
     }
 
     fn probe_model(&self, model: &str) -> Result<ModelCapabilities, AgentError> {
@@ -81,6 +171,15 @@ impl InferenceBackend for OllamaBackend {
         request: InferenceRequest,
         sink: &mut dyn InferenceEventSink,
     ) -> Result<InferenceResult, AgentError> {
+        self.infer_cancellable(request, sink, &TurnCancellation::default())
+    }
+
+    fn infer_cancellable(
+        &self,
+        request: InferenceRequest,
+        sink: &mut dyn InferenceEventSink,
+        cancel: &TurnCancellation,
+    ) -> Result<InferenceResult, AgentError> {
         let serialized = flatten_ollama_messages(&request.messages);
         let body = serde_json::json!({
             "model": request.model,
@@ -91,20 +190,14 @@ impl InferenceBackend for OllamaBackend {
                 "num_ctx": 8192
             }
         });
-        let response = self
-            .client
-            .post(format!("{}/api/chat", self.base_url))
-            .bearer_auth(&self.api_key)
-            .header("Content-Type", "application/json")
-            .body(body.to_string())
-            .send()
-            .map_err(|err| map_transport_error(err, self.timeout_ms))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().unwrap_or_default();
-            return Err(ollama_http_status_error(status.as_u16(), &text));
-        }
-        parse_ollama_stream(response, sink)
+        self.stream_runtime
+            .block_on(self.stream_chat(body.to_string(), sink, cancel))
+    }
+}
+
+async fn wait_for_cancel(cancel: &TurnCancellation) {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
     }
 }
 
@@ -245,33 +338,47 @@ fn parse_show_capabilities(text: &str) -> Result<ModelCapabilities, AgentError> 
     })
 }
 
-fn parse_ollama_stream(
-    response: reqwest::blocking::Response,
-    sink: &mut dyn InferenceEventSink,
-) -> Result<InferenceResult, AgentError> {
-    let mut reader = BufReader::new(response);
-    let mut line = String::new();
-    let mut text = String::new();
-    let mut tool_calls = Vec::new();
-    let mut usage = None;
-    let mut saw_done = false;
-    let mut saw_message = false;
+fn ollama_stream_read_error(err: reqwest::Error) -> AgentError {
+    AgentError::with_details(
+        "OLLAMA_RESPONSE_INVALID",
+        "Ollama stream was invalid.",
+        serde_json::json!({ "error": err.to_string() }),
+    )
+}
 
-    loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line).map_err(|err| {
+fn ollama_timeout_error(timeout_ms: u64) -> AgentError {
+    AgentError::with_details(
+        "OLLAMA_UNAVAILABLE",
+        "Ollama is unavailable. Check the Base URL, network connection, and timeout setting.",
+        serde_json::json!({ "error": "request timed out", "timeoutMs": timeout_ms }),
+    )
+}
+
+#[derive(Default)]
+struct OllamaStreamState {
+    text: String,
+    tool_calls: Vec<NormalizedToolCall>,
+    usage: Option<InferenceUsage>,
+    saw_done: bool,
+    saw_message: bool,
+}
+
+impl OllamaStreamState {
+    fn apply_line(
+        &mut self,
+        line: &[u8],
+        sink: &mut dyn InferenceEventSink,
+    ) -> Result<(), AgentError> {
+        let line = std::str::from_utf8(line).map_err(|err| {
             AgentError::with_details(
                 "OLLAMA_RESPONSE_INVALID",
                 "Ollama stream was invalid.",
                 serde_json::json!({ "error": err.to_string() }),
             )
         })?;
-        if bytes == 0 {
-            break;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return Ok(());
         }
         let chunk = serde_json::from_str::<Value>(trimmed).map_err(|err| {
             AgentError::with_details(
@@ -282,34 +389,43 @@ fn parse_ollama_stream(
         })?;
         apply_stream_chunk(
             &chunk,
-            &mut text,
-            &mut tool_calls,
-            &mut usage,
-            &mut saw_done,
-            &mut saw_message,
+            &mut self.text,
+            &mut self.tool_calls,
+            &mut self.usage,
+            &mut self.saw_done,
+            &mut self.saw_message,
             sink,
-        )?;
+        )
     }
 
-    if !saw_done && !saw_message {
-        return Err(AgentError::new(
-            "OLLAMA_RESPONSE_INVALID",
-            "Ollama stream ended without a chat message.",
-        ));
+    fn finish(self) -> Result<InferenceResult, AgentError> {
+        if !self.saw_done && !self.saw_message {
+            return Err(AgentError::new(
+                "OLLAMA_RESPONSE_INVALID",
+                "Ollama stream ended without a chat message.",
+            ));
+        }
+        if !self.saw_done && self.saw_message {
+            return Err(AgentError::new(
+                "OLLAMA_RESPONSE_INVALID",
+                "Ollama stream ended before the terminal chunk.",
+            ));
+        }
+        Ok(InferenceResult {
+            text: if self.text.is_empty() {
+                None
+            } else {
+                Some(self.text)
+            },
+            tool_calls: self.tool_calls,
+            usage: self.usage,
+            finish_reason: if self.saw_done {
+                Some("stop".into())
+            } else {
+                None
+            },
+        })
     }
-    if !saw_done && saw_message {
-        return Err(AgentError::new(
-            "OLLAMA_RESPONSE_INVALID",
-            "Ollama stream ended before the terminal chunk.",
-        ));
-    }
-
-    Ok(InferenceResult {
-        text: if text.is_empty() { None } else { Some(text) },
-        tool_calls,
-        usage,
-        finish_reason: if saw_done { Some("stop".into()) } else { None },
-    })
 }
 
 fn apply_stream_chunk(
@@ -403,7 +519,9 @@ mod tests {
     use crate::agent::conversation::InferenceAttachment;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::thread;
+    use std::time::Instant;
 
     struct CollectingSink {
         deltas: Vec<String>,
@@ -650,5 +768,122 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, "OLLAMA_RESPONSE_INVALID");
+    }
+
+    fn cancellable_infer(
+        addr: std::net::SocketAddr,
+        cancel: Arc<TurnCancellation>,
+    ) -> thread::JoinHandle<(Result<InferenceResult, AgentError>, Vec<String>)> {
+        thread::spawn(move || {
+            let backend =
+                OllamaBackend::new(&test_config(format!("http://{addr}"), "key")).unwrap();
+            let mut sink = CollectingSink { deltas: Vec::new() };
+            let result = backend.infer_cancellable(
+                InferenceRequest {
+                    model: "fake".into(),
+                    messages: vec![InferenceMessage {
+                        role: "user".into(),
+                        content: Some("hi".into()),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        attachments: Vec::new(),
+                    }],
+                    tools: Vec::new(),
+                },
+                &mut sink,
+                &cancel,
+            );
+            (result, sink.deltas)
+        })
+    }
+
+    fn assert_closed_by_client(mut stream: std::net::TcpStream) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut buffer = [0; 4096];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return,
+                Err(error) => panic!("client kept the connection open: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_aborts_a_request_stuck_before_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = Arc::new(TurnCancellation::default());
+        let infer = cancellable_infer(addr, Arc::clone(&cancel));
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0; 8192];
+        let _ = stream.read(&mut buffer).unwrap();
+
+        let started = Instant::now();
+        cancel.cancel();
+        let (result, _) = infer.join().unwrap();
+        assert_eq!(result.unwrap_err().code, "TURN_INTERRUPTED");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_closed_by_client(stream);
+    }
+
+    #[test]
+    fn cancel_aborts_a_stream_stuck_between_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = Arc::new(TurnCancellation::default());
+        let infer = cancellable_infer(addr, Arc::clone(&cancel));
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0; 8192];
+        let _ = stream.read(&mut buffer).unwrap();
+        let line =
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+            line.len(),
+            line
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        cancel.cancel();
+        let (result, deltas) = infer.join().unwrap();
+        assert_eq!(result.unwrap_err().code, "TURN_INTERRUPTED");
+        assert_eq!(deltas, vec!["partial".to_string()]);
+        assert_closed_by_client(stream);
+    }
+
+    #[test]
+    fn stream_lines_split_across_reads_keep_utf8_text_intact() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 8192];
+            let _ = stream.read(&mut buffer).unwrap();
+            let body = "{\"message\":{\"role\":\"assistant\",\"content\":\"哈囉\"},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            let bytes = body.as_bytes();
+            let split = body.find('哈').unwrap() + 1;
+            stream.write_all(&bytes[..split]).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            stream.write_all(&bytes[split..]).unwrap();
+        });
+        let cancel = Arc::new(TurnCancellation::default());
+        let (result, _) = cancellable_infer(addr, cancel).join().unwrap();
+        assert_eq!(result.unwrap().text.as_deref(), Some("哈囉"));
+        writer.join().unwrap();
     }
 }

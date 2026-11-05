@@ -1,3 +1,4 @@
+use crate::deno::process_tree::ProcessTree;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
@@ -66,6 +67,9 @@ pub struct PersistentProcessSpec {
     pub cwd: Option<PathBuf>,
     pub env_remove: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// Places the child and its descendants in one OS-owned unit (a process
+    /// group or a Job Object) so they can be stopped and proven gone together.
+    pub owned_process_tree: bool,
 }
 
 impl PersistentProcessSpec {
@@ -104,6 +108,11 @@ impl PersistentProcessSpec {
         self.env.push((key.into(), value.into()));
         self
     }
+
+    pub fn owned_process_tree(mut self) -> Self {
+        self.owned_process_tree = true;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +128,11 @@ pub enum PersistentProcessError {
     Io {
         operation: &'static str,
         error: String,
+    },
+    ProcessTreeNotOwned,
+    ProcessTreeRemains {
+        generation: ProcessGeneration,
+        pid: u32,
     },
     ShutdownTimeout {
         generation: ProcessGeneration,
@@ -137,6 +151,11 @@ impl fmt::Display for PersistentProcessError {
             Self::MissingStdout => write!(f, "persistent process stdout was not piped"),
             Self::MissingStderr => write!(f, "persistent process stderr was not piped"),
             Self::Io { operation, error } => write!(f, "persistent process {operation} failed: {error}"),
+            Self::ProcessTreeNotOwned => write!(f, "persistent process does not own a process tree"),
+            Self::ProcessTreeRemains { generation, pid } => write!(
+                f,
+                "persistent process generation {generation} (pid {pid}) still has live descendants",
+            ),
             Self::ShutdownTimeout { generation, pid } => write!(
                 f,
                 "persistent process generation {generation} (pid {pid}) did not exit after shutdown",
@@ -189,6 +208,7 @@ struct PersistentProcessInner {
     pid: u32,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
+    tree: Option<ProcessTree>,
     lifecycle: (Mutex<ProcessLifecycle>, Condvar),
     exit_subscribers: Mutex<Vec<mpsc::Sender<ProcessExit>>>,
 }
@@ -225,13 +245,24 @@ impl PersistentProcess {
         }
         #[cfg(windows)]
         command.creation_flags(CREATE_NO_WINDOW);
+        let spawn_error = |error: io::Error| PersistentProcessError::Spawn {
+            program: spec.program.to_string_lossy().into_owned(),
+            error: error.to_string(),
+        };
+        let prepared_tree = spec
+            .owned_process_tree
+            .then(|| ProcessTree::prepare(&mut command))
+            .transpose()
+            .map_err(spawn_error)?;
 
-        let mut child = command
-            .spawn()
-            .map_err(|error| PersistentProcessError::Spawn {
-                program: spec.program.to_string_lossy().into_owned(),
-                error: error.to_string(),
-            })?;
+        let mut child = command.spawn().map_err(spawn_error)?;
+        let tree = match prepared_tree.map(|tree| tree.attach(&child)).transpose() {
+            Ok(tree) => tree,
+            Err(error) => {
+                terminate_child_after_setup_failure(&mut child);
+                return Err(spawn_error(error));
+            }
+        };
         let pid = child.id();
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
@@ -260,6 +291,7 @@ impl PersistentProcess {
             pid,
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(Some(stdin)),
+            tree,
             lifecycle: (
                 Mutex::new(ProcessLifecycle {
                     exit: None,
@@ -392,6 +424,85 @@ impl PersistentProcess {
             })
     }
 
+    /// Asks the owned tree to stop gracefully. Returns false where the platform
+    /// has no such signal for a detached console, leaving only
+    /// [`Self::terminate_tree`].
+    pub fn interrupt_tree(&self) -> Result<bool, PersistentProcessError> {
+        let tree = self.owned_tree()?;
+        #[cfg(unix)]
+        {
+            if self.is_running() {
+                tree.interrupt()
+                    .map_err(|error| PersistentProcessError::Io {
+                        operation: "interrupt-tree",
+                        error: error.to_string(),
+                    })?;
+            }
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tree;
+            Ok(false)
+        }
+    }
+
+    /// Kills the whole owned tree and returns only once the child has exited
+    /// and no descendant remains. An error means processes may still be alive.
+    pub fn terminate_tree(&self, timeout: Duration) -> Result<(), PersistentProcessError> {
+        let tree = self.owned_tree()?;
+        self.mark_shutdown_requested();
+        let deadline = Instant::now() + timeout;
+        // After the watcher reaps the leader the PGID is no longer reserved,
+        // but the watcher has already signalled the group by then.
+        if self.is_running() {
+            if let Err(error) = tree.terminate() {
+                if self.is_running() {
+                    return Err(PersistentProcessError::Io {
+                        operation: "terminate-tree",
+                        error: error.to_string(),
+                    });
+                }
+            }
+        }
+        let exited = self
+            .wait_for_exit(deadline.saturating_duration_since(Instant::now()))
+            .is_some();
+        if !exited {
+            return Err(PersistentProcessError::ShutdownTimeout {
+                generation: self.generation(),
+                pid: self.pid(),
+            });
+        }
+        loop {
+            match tree.is_empty() {
+                Ok(true) => return Ok(()),
+                Ok(false) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(false) => {
+                    return Err(PersistentProcessError::ProcessTreeRemains {
+                        generation: self.generation(),
+                        pid: self.pid(),
+                    });
+                }
+                Err(error) => {
+                    return Err(PersistentProcessError::Io {
+                        operation: "verify-tree",
+                        error: error.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn owned_tree(&self) -> Result<&ProcessTree, PersistentProcessError> {
+        self.inner
+            .tree
+            .as_ref()
+            .ok_or(PersistentProcessError::ProcessTreeNotOwned)
+    }
+
     /// Mark this process as intentionally stopping and terminate it. The
     /// resulting exit event is therefore classified as expected shutdown.
     pub fn force_kill(&self) -> Result<(), PersistentProcessError> {
@@ -509,6 +620,12 @@ fn spawn_exit_watcher(inner: Arc<PersistentProcessInner>) {
     thread::Builder::new()
         .name(format!("pedelec-runtime-exit-{}", inner.generation))
         .spawn(move || loop {
+            // Reaping the leader releases its PGID for reuse, so descendants
+            // must be killed first. They have no owner once the leader is gone.
+            #[cfg(unix)]
+            if let Some(tree) = inner.tree.as_ref().filter(|tree| tree.leader_exited()) {
+                let _ = tree.terminate();
+            }
             let result = {
                 let mut child = inner.child.lock().expect("persistent child mutex poisoned");
                 child.as_mut().map(Child::try_wait)

@@ -82,6 +82,9 @@ async function typedOnToolNameFromCreateSession() {
     },
   });
 
+  const stopped: Promise<void> = session.stop();
+  void stopped;
+
   session.onTool((name, args, ctx) => {
     const allowed: "get_selection" | "replace_text" = name;
     const stillUnknown: unknown = args;

@@ -1,4 +1,5 @@
 use super::super::backend::ModelCapabilities;
+use super::super::cancellation::TurnCancellation;
 use super::super::lifecycle::LifecycleGate;
 use super::super::session::AgentSession;
 use super::protocol::ProtocolWriter;
@@ -18,6 +19,9 @@ pub enum AttachmentState {
 pub struct AttachmentControl {
     pub state: AttachmentState,
     pub committed_turn_ids: HashSet<String>,
+    /// Lives outside the session mutex, which the turn worker holds for the
+    /// whole turn, so `turn/cancel` can reach a running turn.
+    pub cancellation: Option<Arc<TurnCancellation>>,
 }
 
 pub struct SessionAttachment {
@@ -61,6 +65,7 @@ impl SessionAttachment {
             control: Mutex::new(AttachmentControl {
                 state: AttachmentState::Ready,
                 committed_turn_ids,
+                cancellation: None,
             }),
             session: Mutex::new(session),
         })

@@ -63,6 +63,7 @@ type DemoSessionState = {
   createdAt: number;
   updatedAt: number;
   sending: boolean;
+  stopping: boolean;
   hasStartedSendText: boolean;
   prepared: boolean;
   preparing: boolean;
@@ -220,8 +221,21 @@ export default function App() {
         session.status === "idle" &&
         !session.resuming &&
         !session.sending &&
+        !session.stopping &&
         !session.preparing &&
         !session.uploadingAsset,
+    );
+  });
+  const canStop = createMemo(() => {
+    const session = activeSession();
+    return Boolean(
+      session &&
+        !session.stopping &&
+        !session.preparing &&
+        !session.resuming &&
+        session.status !== "ended" &&
+        session.status !== "error" &&
+        (session.status === "running" || session.status === "waiting_tool_result" || session.sending),
     );
   });
   const canUploadAsset = createMemo(() => {
@@ -525,9 +539,32 @@ export default function App() {
       await session.session.sendText(text);
       appendSessionEvent(session.sessionId, "send_text_resolved", {});
     } catch (err) {
-      recordError(toDemoError(err, session.sessionId), session.sessionId);
+      const error = toPedelecError(err, "SEND_TEXT_FAILED", "Failed to send text.");
+      if (error.code === "TURN_INTERRUPTED") {
+        appendSessionEvent(session.sessionId, "send_text_interrupted", { code: error.code });
+      } else {
+        recordError(toDemoError(err, session.sessionId), session.sessionId);
+      }
     } finally {
       updateSession(session.sessionId, (current) => ({ ...current, sending: false, updatedAt: Date.now() }));
+    }
+  }
+
+  async function stopActiveTurn() {
+    const state = activeSession();
+    if (!state || !canStop()) return;
+
+    updateSession(state.sessionId, (current) => ({ ...current, stopping: true, updatedAt: Date.now() }));
+    appendSessionEvent(state.sessionId, "stop_session_requested", {});
+
+    try {
+      await state.session.stop();
+      appendSessionEvent(state.sessionId, "stop_session_resolved", {});
+    } catch (err) {
+      recordError(toDemoError(err, state.sessionId), state.sessionId);
+      appendSessionEvent(state.sessionId, "stop_session_rejected", {});
+    } finally {
+      updateSession(state.sessionId, (current) => ({ ...current, stopping: false, updatedAt: Date.now() }));
     }
   }
 
@@ -656,6 +693,7 @@ export default function App() {
       createdAt: now,
       updatedAt: now,
       sending: false,
+      stopping: false,
       hasStartedSendText: false,
       prepared: false,
       preparing: false,
@@ -1240,9 +1278,20 @@ export default function App() {
               onInput={(event) => setPrompt(event.currentTarget.value)}
               placeholder="Send text to the active session"
             />
-            <button type="submit" disabled={!canSend()}>
-              Send
-            </button>
+            <div class="send-actions">
+              <button type="submit" disabled={!canSend()}>
+                Send
+              </button>
+              <button
+                type="button"
+                class="danger"
+                disabled={!canStop()}
+                title="Stop the current turn without ending the session"
+                onClick={() => void stopActiveTurn()}
+              >
+                {activeSession()?.stopping ? "Stopping..." : "■ Stop"}
+              </button>
+            </div>
           </form>
 
           <Panel title="Tool Calls">

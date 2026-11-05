@@ -1746,6 +1746,29 @@ pub struct EndThreadInput {
     pub thread_id: String,
 }
 
+/// Requests a soft stop of the active user turn. The thread, its provider
+/// session and its workspace all remain valid.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StopThreadInput {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_operation_id: Option<String>,
+}
+
+/// Admission result of `stop_thread`. This is an acknowledgement only: it
+/// never states that the provider has stopped. `no_op` means there is nothing
+/// to stop; otherwise the caller waits for the terminal of the target
+/// operation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StopThreadOutput {
+    pub thread_id: String,
+    pub no_op: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_operation_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeThreadInput {
@@ -1926,6 +1949,44 @@ pub struct PersistentProviderEndIntent {
     pub active_provider_turn_id: Option<String>,
 }
 
+/// Identifies the one user turn a runtime must stop. `local_turn_id` is the
+/// stable Pedelec identity; `active_provider_turn_id` is refreshed on every
+/// retry so a late-assigned provider turn id reaches the runtime.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistentProviderStopIntent {
+    pub thread_id: String,
+    pub provider: ProviderCode,
+    pub operation_id: String,
+    pub local_turn_id: String,
+    pub provider_session_id: Option<String>,
+    pub active_provider_turn_id: Option<String>,
+}
+
+/// What a runtime did with a stop intent. Neither value proves the turn has
+/// stopped; only the turn's own terminal event does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderStopDispatch {
+    /// The stop control is on its way, or the turn already finished. The
+    /// terminal arrives through the runtime's normal event path.
+    Requested,
+    /// The runtime has not bound this turn yet. Retry until the deadline.
+    NotReady,
+}
+
+/// Outcome of stop admission. `join_active` is false for a repeated stop of
+/// the same turn, which must not start a second control path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopThreadStart {
+    NoOp {
+        output: StopThreadOutput,
+    },
+    Stop {
+        output: StopThreadOutput,
+        intent: PersistentProviderStopIntent,
+        first_request: bool,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PersistentRuntimeOperation {
     EnsureSession {
@@ -2015,6 +2076,14 @@ pub enum ProviderRuntimeEvent {
         provider_turn_id: Option<String>,
         success: bool,
         error: Option<PedelecError>,
+    },
+    /// The provider reported that this turn was interrupted. It settles as a
+    /// reusable stop only when Core has a stop pending for the same operation;
+    /// otherwise `error` applies as an ordinary failure.
+    TurnInterrupted {
+        thread_id: String,
+        provider_turn_id: Option<String>,
+        error: PedelecError,
     },
     ProviderError {
         thread_id: String,
@@ -2151,14 +2220,21 @@ pub struct PendingProviderOperation {
     pub operation_id: String,
     pub kind: PendingProviderOperationKind,
     pub started_at: DateTime<Utc>,
+    /// Local turn identity of a user operation. Provider state may replace
+    /// the active id with the provider's own, so stop intents read this one.
+    pub local_turn_id: Option<String>,
+    /// Lives on the operation so it cannot outlive or leak into another turn.
+    pub stop_requested: bool,
 }
 
 impl PendingProviderOperation {
-    fn user(operation_id: String) -> Self {
+    fn user(operation_id: String, local_turn_id: String) -> Self {
         Self {
             operation_id,
             kind: PendingProviderOperationKind::UserTurn,
             started_at: Utc::now(),
+            local_turn_id: Some(local_turn_id),
+            stop_requested: false,
         }
     }
 
@@ -2167,6 +2243,8 @@ impl PendingProviderOperation {
             operation_id,
             kind: PendingProviderOperationKind::Prepare,
             started_at: Utc::now(),
+            local_turn_id: None,
+            stop_requested: false,
         }
     }
 
@@ -4961,7 +5039,7 @@ impl CoreRuntime {
         }
         self.pending_provider_operations.insert(
             thread_id.to_string(),
-            PendingProviderOperation::user(operation_id.clone()),
+            PendingProviderOperation::user(operation_id.clone(), local_turn_id.clone()),
         );
         self.event_bus.emit_status_changed_for_operation(
             thread_id,
@@ -5266,6 +5344,11 @@ impl CoreRuntime {
                     self.finish_persistent_operation(&thread_id, false, Some(error))
                 }
             }
+            ProviderRuntimeEvent::TurnInterrupted {
+                thread_id,
+                provider_turn_id,
+                error,
+            } => self.reduce_runtime_turn_interrupted(&thread_id, provider_turn_id, error),
             ProviderRuntimeEvent::ProviderError {
                 thread_id,
                 provider_turn_id,
@@ -5299,6 +5382,41 @@ impl CoreRuntime {
                 Ok(())
             }
         }
+    }
+
+    fn reduce_runtime_turn_interrupted(
+        &mut self,
+        thread_id: &str,
+        provider_turn_id: Option<String>,
+        error: PedelecError,
+    ) -> Result<(), PedelecError> {
+        self.validate_runtime_turn_allow_stopping(thread_id, provider_turn_id.as_deref())?;
+        let Some(operation) = self.pending_provider_operations.get(thread_id) else {
+            return Err(runtime_protocol_error(
+                thread_id,
+                "provider operation is not active",
+            ));
+        };
+        if !operation.stop_requested {
+            return self.finish_persistent_operation(thread_id, false, Some(error));
+        }
+        // A stopped thread becomes reusable, so its terminal must be proven
+        // to belong to this turn. Local ids are not protected by the
+        // provider-id comparison in the shared turn validation.
+        if let Some(turn_id) = provider_turn_id.as_deref() {
+            let active = self
+                .thread_manager
+                .provider_state(thread_id)
+                .and_then(|state| state.active_provider_turn_id.as_deref());
+            if active != Some(turn_id) && operation.local_turn_id.as_deref() != Some(turn_id) {
+                return Err(runtime_protocol_error(
+                    thread_id,
+                    "interrupted event does not match the stopped turn",
+                ));
+            }
+        }
+        let interrupted = turn_interrupted_error(thread_id, &operation.operation_id);
+        self.finish_persistent_operation(thread_id, false, Some(interrupted))
     }
 
     fn reduce_runtime_session_ready(
@@ -5510,12 +5628,21 @@ impl CoreRuntime {
             return Ok(());
         }
 
-        let next_status = if success || operation.kind() == PendingProviderOperationKind::Prepare {
+        // Only a requested stop reaches here with this code, and it is not a
+        // failure: the thread stays reusable and no error event is published.
+        let interrupted = operation.stop_requested
+            && error
+                .as_ref()
+                .is_some_and(|error| error.code == error_codes::TURN_INTERRUPTED);
+        let next_status = if success
+            || interrupted
+            || operation.kind() == PendingProviderOperationKind::Prepare
+        {
             ThreadStatus::Idle
         } else {
             ThreadStatus::Error
         };
-        if let Some(error) = error.clone() {
+        if let Some(error) = error.clone().filter(|_| !interrupted) {
             self.emit_thread_provider_error_for_operation(thread_id, error, Some(&operation_id));
         }
         if let Ok(thread) = self.thread_manager.thread_mut(thread_id) {
@@ -5545,6 +5672,195 @@ impl CoreRuntime {
             },
         );
         Ok(())
+    }
+
+    /// Admits a soft stop of the active user turn. This only records intent;
+    /// provider control runs outside the Core lock.
+    ///
+    /// From here on the turn cannot start new tools. A waiting tool is failed
+    /// so a provider blocked on it can observe the stop.
+    pub fn begin_stop_thread(
+        &mut self,
+        input: StopThreadInput,
+    ) -> Result<StopThreadStart, PedelecError> {
+        let thread_id = input.thread_id;
+        let status = self.thread_manager.thread(&thread_id)?.status.clone();
+        let details = serde_json::json!({ "threadId": thread_id });
+        match status {
+            ThreadStatus::Idle => {
+                // A target means the expected turn already finished. Without
+                // one, the caller's turn has not been admitted yet.
+                let target_operation_id = input
+                    .expected_operation_id
+                    .filter(|expected| self.is_last_completed(&thread_id, expected));
+                return Ok(StopThreadStart::NoOp {
+                    output: StopThreadOutput {
+                        thread_id,
+                        no_op: true,
+                        target_operation_id,
+                    },
+                });
+            }
+            ThreadStatus::Ended => {
+                return Err(PedelecError::with_details(
+                    error_codes::THREAD_ENDED,
+                    "thread has ended",
+                    details,
+                ));
+            }
+            ThreadStatus::Stopping | ThreadStatus::Starting => {
+                return Err(PedelecError::with_details(
+                    error_codes::THREAD_BUSY,
+                    "thread cannot be stopped in its current lifecycle state",
+                    details,
+                ));
+            }
+            ThreadStatus::Error => {
+                return Err(PedelecError::with_details(
+                    error_codes::PROVIDER_COMMAND_FAILED,
+                    "thread is in error state",
+                    details,
+                ));
+            }
+            ThreadStatus::Running | ThreadStatus::WaitingToolResult => {}
+        }
+
+        if let Some(expected) = input.expected_operation_id.as_deref() {
+            let active = self
+                .pending_provider_operations
+                .get(&thread_id)
+                .map(|operation| operation.operation_id.as_str());
+            if active.is_some_and(|active| active != expected)
+                && self.is_last_completed(&thread_id, expected)
+            {
+                // A newer turn must never be interrupted by a stale stop.
+                return Ok(StopThreadStart::NoOp {
+                    output: StopThreadOutput {
+                        thread_id,
+                        no_op: true,
+                        target_operation_id: Some(expected.to_string()),
+                    },
+                });
+            }
+        }
+        let Some(operation) = self.pending_provider_operations.get_mut(&thread_id) else {
+            return Err(PedelecError::with_details(
+                error_codes::PROVIDER_COMMAND_FAILED,
+                "thread is running without an active operation",
+                details,
+            ));
+        };
+        if operation.kind() != PendingProviderOperationKind::UserTurn {
+            return Err(PedelecError::with_details(
+                error_codes::THREAD_BUSY,
+                "prepare cannot be stopped",
+                details,
+            ));
+        }
+        if let Some(expected) = input
+            .expected_operation_id
+            .as_deref()
+            .filter(|expected| *expected != operation.operation_id)
+        {
+            return Err(PedelecError::with_details(
+                error_codes::THREAD_BUSY,
+                "expected operation is not the active operation",
+                serde_json::json!({
+                    "threadId": thread_id,
+                    "expectedOperationId": expected,
+                }),
+            ));
+        }
+        let first_request = !operation.stop_requested;
+        operation.stop_requested = true;
+        let operation_id = operation.operation_id.clone();
+
+        if first_request {
+            let error = turn_interrupted_error(&thread_id, &operation_id);
+            self.tool_request_broker
+                .clear_thread_with_error(&thread_id, error);
+            if status == ThreadStatus::WaitingToolResult {
+                if let Ok(thread) = self.thread_manager.thread_mut(&thread_id) {
+                    thread.status = ThreadStatus::Running;
+                    thread.updated_at = Utc::now();
+                }
+                self.event_bus.emit_status_changed_for_operation(
+                    &thread_id,
+                    ThreadStatus::Running,
+                    Some(&operation_id),
+                );
+            }
+        }
+
+        let intent = self.stop_intent(&thread_id, &operation_id).ok_or_else(|| {
+            runtime_protocol_error(&thread_id, "active user turn has no local turn id")
+        })?;
+        Ok(StopThreadStart::Stop {
+            output: StopThreadOutput {
+                thread_id,
+                no_op: false,
+                target_operation_id: Some(operation_id),
+            },
+            intent,
+            first_request,
+        })
+    }
+
+    fn is_last_completed(&self, thread_id: &str, operation_id: &str) -> bool {
+        self.last_completed_operations
+            .get(thread_id)
+            .is_some_and(|completed| completed.operation_id == operation_id)
+    }
+
+    /// Current stop target, or `None` once that operation has reached a
+    /// terminal or `end()` has taken ownership of the thread.
+    pub fn stop_intent(
+        &self,
+        thread_id: &str,
+        operation_id: &str,
+    ) -> Option<PersistentProviderStopIntent> {
+        let operation = self.pending_provider_operations.get(thread_id)?;
+        if operation.operation_id != operation_id || !operation.stop_requested {
+            return None;
+        }
+        let thread = self.thread_manager.thread(thread_id).ok()?;
+        if thread.status == ThreadStatus::Stopping {
+            return None;
+        }
+        let state = self.thread_manager.provider_state(thread_id)?;
+        Some(PersistentProviderStopIntent {
+            thread_id: thread_id.to_string(),
+            provider: thread.provider.clone(),
+            operation_id: operation_id.to_string(),
+            local_turn_id: operation.local_turn_id.clone()?,
+            provider_session_id: state.provider_session_id.clone(),
+            active_provider_turn_id: state.active_provider_turn_id.clone(),
+        })
+    }
+
+    /// Fails closed: without terminal proof the thread must not look reusable.
+    /// A no-op when the operation already settled, so it never overwrites a
+    /// terminal that won the race against the stop deadline.
+    pub fn fail_stop_thread(
+        &mut self,
+        thread_id: &str,
+        operation_id: &str,
+        error: PedelecError,
+    ) -> bool {
+        if self.stop_intent(thread_id, operation_id).is_none() {
+            return false;
+        }
+        self.finish_persistent_operation(thread_id, false, Some(error))
+            .is_ok()
+    }
+
+    fn ensure_turn_not_stopping(&self, thread_id: &str) -> Result<(), PedelecError> {
+        match self.pending_provider_operations.get(thread_id) {
+            Some(operation) if operation.stop_requested => {
+                Err(turn_interrupted_error(thread_id, &operation.operation_id))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn fail_provider_execution_dispatch(
@@ -6121,6 +6437,7 @@ impl CoreRuntime {
     ) -> Result<DenoExecutionIntent, PedelecError> {
         self.ensure_runtime_full_access_active(&input.thread_id)?;
         self.ensure_deno_module_setup_ready(&input.thread_id)?;
+        self.ensure_turn_not_stopping(&input.thread_id)?;
         let thread = self.thread_manager.thread(&input.thread_id)?;
         match thread.status {
             ThreadStatus::Running | ThreadStatus::WaitingToolResult => {}
@@ -6212,6 +6529,7 @@ impl CoreRuntime {
         &mut self,
         input: ToolCallInput,
     ) -> Result<ToolInvocationRegistration, PedelecError> {
+        self.ensure_turn_not_stopping(&input.thread_id)?;
         let thread_status = self.thread_manager.thread(&input.thread_id)?.status.clone();
         match &thread_status {
             ThreadStatus::Running | ThreadStatus::WaitingToolResult => {}
@@ -11078,6 +11396,8 @@ pub mod error_codes {
     pub const THREAD_ACCESS_DENIED: &str = "THREAD_ACCESS_DENIED";
     pub const THREAD_BUSY: &str = "THREAD_BUSY";
     pub const THREAD_ENDED: &str = "THREAD_ENDED";
+    pub const TURN_INTERRUPTED: &str = "TURN_INTERRUPTED";
+    pub const TURN_STOP_FAILED: &str = "TURN_STOP_FAILED";
     pub const DENO_ARGS_INVALID: &str = "DENO_ARGS_INVALID";
     pub const DENO_ENTRYPOINT_INVALID: &str = "DENO_ENTRYPOINT_INVALID";
     pub const DENO_IMPORT_MAP_INVALID: &str = "DENO_IMPORT_MAP_INVALID";
@@ -11228,6 +11548,14 @@ fn resolve_operation_id(operation_id: Option<String>) -> Result<String, PedelecE
 
 fn new_provider_turn_id() -> String {
     format!("local_{}", Uuid::new_v4().simple())
+}
+
+fn turn_interrupted_error(thread_id: &str, operation_id: &str) -> PedelecError {
+    PedelecError::with_details(
+        error_codes::TURN_INTERRUPTED,
+        "turn was interrupted by session stop",
+        serde_json::json!({ "threadId": thread_id, "operationId": operation_id }),
+    )
 }
 
 fn runtime_protocol_error(thread_id: &str, message: &str) -> PedelecError {

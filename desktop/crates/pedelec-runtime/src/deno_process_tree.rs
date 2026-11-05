@@ -160,6 +160,8 @@ impl Drop for ManagedChild {
     }
 }
 
+pub(crate) use platform::ProcessTree;
+
 #[cfg(unix)]
 mod platform {
     use super::*;
@@ -179,19 +181,84 @@ mod platform {
     }
 
     #[derive(Debug)]
-    pub(super) struct ProcessTree {
+    pub(crate) struct ProcessTree {
         pgid: libc::pid_t,
     }
     impl ProcessTree {
-        pub(super) fn prepare(command: &mut Command) -> io::Result<Self> {
+        pub(crate) fn prepare(command: &mut Command) -> io::Result<Self> {
             // Applied in the child before exec, so script code cannot spawn
             // descendants before it belongs to its own group.
             command.process_group(0);
             Ok(Self { pgid: 0 })
         }
-        pub(super) fn attach(mut self, child: &Child) -> io::Result<Self> {
+        pub(crate) fn attach(mut self, child: &Child) -> io::Result<Self> {
             self.pgid = child.id() as libc::pid_t;
             Ok(self)
+        }
+
+        /// Sends SIGINT to the whole group, as a terminal's Ctrl-C would.
+        pub(crate) fn interrupt(&self) -> io::Result<()> {
+            if self.pgid <= 0 {
+                return Err(io::Error::other("invalid process group"));
+            }
+            if unsafe { libc::kill(-self.pgid, libc::SIGINT) } == -1 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        }
+
+        /// True when the leader has exited but has not been reaped. Its PID,
+        /// and so the PGID, cannot be reused while this holds.
+        pub(crate) fn leader_exited(&self) -> bool {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pgid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            result == 0 && unsafe { info.si_pid() } == self.pgid
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(crate) fn is_empty(&self) -> io::Result<bool> {
+            // kill(-pgid, 0) reports EPERM for a zombie-only group on macOS,
+            // so membership is read directly.
+            let mut pids = [0 as libc::pid_t; 128];
+            let count = unsafe {
+                proc_listpgrppids(
+                    self.pgid,
+                    pids.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&pids) as libc::c_int,
+                )
+            };
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                return if error.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(true)
+                } else {
+                    Err(error)
+                };
+            }
+            Ok(count == 0)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub(crate) fn is_empty(&self) -> io::Result<bool> {
+            if unsafe { libc::kill(-self.pgid, 0) } == 0 {
+                return Ok(false);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                Ok(true)
+            } else {
+                Err(error)
+            }
         }
         #[cfg(all(test, target_os = "macos"))]
         pub(super) fn test_set_pgid(&mut self, pgid: libc::pid_t) {
@@ -243,7 +310,7 @@ mod platform {
             Ok(count == 1 && pids[0] == self.pgid)
         }
 
-        pub(super) fn terminate(&self) -> io::Result<()> {
+        pub(crate) fn terminate(&self) -> io::Result<()> {
             if self.pgid <= 0 {
                 return Err(io::Error::other("invalid Deno process group"));
             }
@@ -271,11 +338,29 @@ mod platform {
     use windows_sys::Win32::System::Threading::*;
 
     #[derive(Debug)]
-    pub(super) struct ProcessTree {
+    pub(crate) struct ProcessTree {
         job: OwnedHandle,
     }
     impl ProcessTree {
-        pub(super) fn prepare(command: &mut Command) -> io::Result<Self> {
+        pub(crate) fn is_empty(&self) -> io::Result<bool> {
+            let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
+                unsafe { std::mem::zeroed() };
+            if unsafe {
+                QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    &mut accounting as *mut _ as _,
+                    std::mem::size_of_val(&accounting) as u32,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(accounting.ActiveProcesses == 0)
+        }
+
+        pub(crate) fn prepare(command: &mut Command) -> io::Result<Self> {
             // No user code runs until assignment succeeds. Preserve hidden
             // console behavior and never enable job breakaway/inheritance.
             command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
@@ -301,7 +386,7 @@ mod platform {
             }
             Ok(tree)
         }
-        pub(super) fn attach(self, child: &Child) -> io::Result<Self> {
+        pub(crate) fn attach(self, child: &Child) -> io::Result<Self> {
             if unsafe { AssignProcessToJobObject(self.job.as_raw_handle(), child.as_raw_handle()) }
                 == 0
             {
@@ -335,7 +420,7 @@ mod platform {
                 "suspended Deno primary thread was not found",
             ))
         }
-        pub(super) fn terminate(&self) -> io::Result<()> {
+        pub(crate) fn terminate(&self) -> io::Result<()> {
             if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
                 return Err(io::Error::last_os_error());
             }

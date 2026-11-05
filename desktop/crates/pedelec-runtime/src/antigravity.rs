@@ -13,10 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvError, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_ANTIGRAVITY_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_TREE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AntigravityReasoningEffort {
@@ -148,7 +150,8 @@ impl AntigravityRuntimeLaunchConfig {
         for (key, value) in &self.env {
             spec = spec.env(key.clone(), value.clone());
         }
-        spec
+        // Stop must be able to end tool subprocesses with the agent.
+        spec.owned_process_tree()
     }
 }
 
@@ -178,6 +181,13 @@ pub enum AntigravityRuntimeEvent {
         local_turn_id: Option<String>,
         usage: Value,
     },
+    /// The terminal of a turn this controller stopped. Only emitted once its
+    /// process tree is proven gone.
+    TurnInterrupted {
+        local_turn_id: String,
+        status: String,
+        conversation_id: Option<String>,
+    },
     TurnCompleted {
         local_turn_id: Option<String>,
         status: String,
@@ -200,12 +210,25 @@ pub enum AntigravityRuntimeEvent {
     },
 }
 
+/// Result of a soft stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravityStopOutcome {
+    /// The turn or its conversation identity does not exist yet; ask again.
+    NotReady,
+    /// The process tree is proven gone and `TurnInterrupted` was emitted. The
+    /// next turn starts a new process on the same conversation.
+    Stopped,
+    /// The turn reached its own terminal first, or another stop owns it.
+    AlreadyFinished,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AntigravityRuntimeError {
     RuntimeStart(String),
     Busy,
     ShuttingDown,
     Write(String),
+    StopUnconfirmed(String),
 }
 
 impl fmt::Display for AntigravityRuntimeError {
@@ -215,6 +238,9 @@ impl fmt::Display for AntigravityRuntimeError {
             Self::Busy => write!(f, "Antigravity runtime already has an active operation"),
             Self::ShuttingDown => write!(f, "Antigravity runtime is shutting down"),
             Self::Write(error) => write!(f, "Antigravity stdin write failed: {error}"),
+            Self::StopUnconfirmed(error) => {
+                write!(f, "Antigravity stop could not be confirmed: {error}")
+            }
         }
     }
 }
@@ -253,6 +279,10 @@ struct ControllerState {
     active: Option<ActiveOperation>,
     fatal: bool,
     shutdown: bool,
+    /// While set, the process exiting is the expected result of the stop and
+    /// `interrupted_status` holds the provider's own terminal once it arrives.
+    stopping: bool,
+    interrupted_status: Option<String>,
 }
 
 #[derive(Debug)]
@@ -295,6 +325,8 @@ impl AntigravityStreamController {
             active: None,
             fatal: false,
             shutdown: false,
+            stopping: false,
+            interrupted_status: None,
         }));
         let operation_gate = Arc::new(Mutex::new(()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -458,6 +490,102 @@ impl AntigravityStreamController {
             .lock()
             .expect("Antigravity traffic mutex poisoned")
             .recv_timeout(timeout)
+    }
+
+    /// Stops one user turn and retires this process generation.
+    ///
+    /// Headless Antigravity has no in-band stop: `control_request` ends the
+    /// session with an error and stdin EOF waits for the turn. So the process
+    /// tree is interrupted, given a bounded grace to report its terminal, then
+    /// killed and verified empty. The conversation stays on disk and the next
+    /// turn resumes it with `--conversation`. Blocks for at most the grace plus
+    /// the tree timeout, so it must run outside the Core lock.
+    pub fn stop_turn(
+        &self,
+        local_turn_id: &str,
+    ) -> Result<AntigravityStopOutcome, AntigravityRuntimeError> {
+        {
+            let _gate = self
+                .operation_gate
+                .lock()
+                .expect("Antigravity operation gate mutex poisoned");
+            let mut state = self
+                .state
+                .lock()
+                .expect("Antigravity controller state mutex poisoned");
+            if state.shutdown || self.shutdown.load(Ordering::Acquire) {
+                return Err(AntigravityRuntimeError::ShuttingDown);
+            }
+            if state.fatal || !self.process.is_running() {
+                return Err(AntigravityRuntimeError::RuntimeStart(
+                    "runtime generation is not healthy".to_string(),
+                ));
+            }
+            let Some(active) = state.active.as_ref() else {
+                return Ok(AntigravityStopOutcome::NotReady);
+            };
+            if active.local_turn_id.as_deref() != Some(local_turn_id) || state.stopping {
+                return Ok(AntigravityStopOutcome::AlreadyFinished);
+            }
+            // Restarting without an id would silently begin a new conversation.
+            if state.conversation_id.is_none() {
+                return Ok(AntigravityStopOutcome::NotReady);
+            }
+            state.stopping = true;
+        }
+
+        // A failed signal still ends in the tree kill below.
+        let _ = self.process.interrupt_tree();
+        let deadline = Instant::now() + STOP_GRACE;
+        loop {
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("Antigravity controller state mutex poisoned");
+                if state.interrupted_status.is_some() {
+                    break;
+                }
+                if state.active.is_none() {
+                    state.stopping = false;
+                    return Ok(AntigravityStopOutcome::AlreadyFinished);
+                }
+            }
+            if !self.process.is_running() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        self.shutdown.store(true, Ordering::Release);
+        let status = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("Antigravity controller state mutex poisoned");
+            state.shutdown = true;
+            state.active = None;
+            state.interrupted_status.take()
+        };
+        self.process
+            .terminate_tree(STOP_TREE_TIMEOUT)
+            .map_err(|error| AntigravityRuntimeError::StopUnconfirmed(error.to_string()))?;
+        let _ = self
+            .event_tx
+            .send(AntigravityRuntimeEvent::TurnInterrupted {
+                local_turn_id: local_turn_id.to_string(),
+                status: status.unwrap_or_else(|| "PROCESS_EXITED".to_string()),
+                conversation_id: self.conversation_id(),
+            });
+        Ok(AntigravityStopOutcome::Stopped)
+    }
+
+    /// Ends a generation whose stop could not be confirmed.
+    pub fn retire_after_failed_stop(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.fatal = true;
+        }
+        let _ = self.process.terminate_tree(STOP_TREE_TIMEOUT);
     }
 
     pub fn shutdown_runtime(&self) -> Result<(), AntigravityRuntimeError> {
@@ -776,6 +904,20 @@ fn handle_result(
     };
 
     let success = status == "SUCCESS";
+    if active.kind == ActiveOperationKind::UserTurn
+        && matches!(status.as_str(), "INTERRUPTED" | "CANCELED")
+    {
+        let mut state = context
+            .state
+            .lock()
+            .map_err(|_| "Antigravity controller state mutex poisoned".to_string())?;
+        if state.stopping {
+            // `stop_turn` owns the terminal: it publishes one only after the
+            // tree is proven gone. A partial response is not a final answer.
+            state.interrupted_status = Some(status);
+            return Ok(());
+        }
+    }
     match active.kind {
         ActiveOperationKind::Prepare => {
             if let Some(usage) = usage {
@@ -876,7 +1018,7 @@ fn mark_disconnected(context: &StreamLoopContext, reason: String) {
             Ok(state) => state,
             Err(_) => return,
         };
-        if state.fatal || state.shutdown {
+        if state.fatal || state.shutdown || state.stopping {
             return;
         }
         state.fatal = true;

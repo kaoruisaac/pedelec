@@ -17,6 +17,7 @@ use std::sync::mpsc::{self, RecvError, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use uuid::Uuid;
 
 pub const DEFAULT_CLAUDE_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -199,6 +200,13 @@ pub enum ClaudeRuntimeEvent {
         error: Option<Value>,
         session_id: Option<String>,
     },
+    /// The terminal of a turn this controller asked to interrupt.
+    TurnInterrupted {
+        local_turn_id: String,
+        status: String,
+        error: Value,
+        session_id: Option<String>,
+    },
     Stderr {
         text: String,
     },
@@ -211,6 +219,15 @@ pub enum ClaudeRuntimeEvent {
         pid: u32,
         reason: String,
     },
+}
+
+/// Result of asking for a soft stop. Neither value proves the turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeInterruptRequest {
+    /// Claude has not visibly started this turn; ask again.
+    NotReady,
+    /// The interrupt was written, or the turn is no longer active.
+    Requested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +280,10 @@ struct ActiveOperation {
     kind: ActiveOperationKind,
     local_turn_id: Option<String>,
     seen_artifacts: HashSet<String>,
+    /// An interrupt written before Claude reads the prompt would be lost, so
+    /// it waits for the first frame of this operation.
+    saw_frame: bool,
+    stop_request_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -399,6 +420,8 @@ impl ClaudeStreamController {
                 kind,
                 local_turn_id: local_turn_id.clone(),
                 seen_artifacts: HashSet::new(),
+                saw_frame: false,
+                stop_request_id: None,
             });
         }
 
@@ -428,6 +451,71 @@ impl ClaudeStreamController {
             }
         }
         Ok(())
+    }
+
+    /// Writes one `interrupt` control request on the live stdin. The stream
+    /// and session stay open. The `control_response` is only an
+    /// acknowledgement: the turn ends with its own `result` frame.
+    pub fn request_interrupt(
+        &self,
+        local_turn_id: &str,
+    ) -> Result<ClaudeInterruptRequest, ClaudeRuntimeError> {
+        let _gate = self
+            .operation_gate
+            .lock()
+            .expect("Claude operation gate mutex poisoned");
+        let request = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("Claude controller state mutex poisoned");
+            if state.shutdown || self.shutdown.load(Ordering::Acquire) {
+                return Err(ClaudeRuntimeError::ShuttingDown);
+            }
+            if state.fatal || !self.process.is_running() {
+                return Err(ClaudeRuntimeError::RuntimeStart(
+                    "runtime generation is not healthy".to_string(),
+                ));
+            }
+            let Some(active) = state.active.as_mut() else {
+                return Ok(ClaudeInterruptRequest::NotReady);
+            };
+            if active.local_turn_id.as_deref() != Some(local_turn_id)
+                || active.stop_request_id.is_some()
+            {
+                return Ok(ClaudeInterruptRequest::Requested);
+            }
+            if !active.saw_frame {
+                return Ok(ClaudeInterruptRequest::NotReady);
+            }
+            let request_id = format!("pedelec-stop-{}", Uuid::new_v4().simple());
+            active.stop_request_id = Some(request_id.clone());
+            claude_interrupt_request(&request_id)
+        };
+        if let Err(error) = write_json_line(&self.writer, &request) {
+            if let Ok(mut state) = self.state.lock() {
+                state.fatal = true;
+            }
+            let _ = self.process.retire();
+            return Err(ClaudeRuntimeError::Write(error));
+        }
+        let traffic = self.protocol_logger.capture(
+            "client_to_provider",
+            "event",
+            &request,
+            Some(&self.thread_id),
+            false,
+        );
+        let _ = self.traffic_tx.send(traffic);
+        Ok(ClaudeInterruptRequest::Requested)
+    }
+
+    /// Ends a generation whose interrupt was never confirmed.
+    pub fn retire_after_failed_stop(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.fatal = true;
+        }
+        let _ = self.process.retire();
     }
 
     pub fn recv_event(&self) -> Result<ClaudeRuntimeEvent, RecvError> {
@@ -493,6 +581,14 @@ fn claude_user_input(prompt: &str) -> Value {
             "role": "user",
             "content": prompt,
         }
+    })
+}
+
+fn claude_interrupt_request(request_id: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "interrupt" },
     })
 }
 
@@ -822,6 +918,31 @@ fn result_is_success(object: &Map<String, Value>) -> bool {
     matches!(subtype, Some("success"))
 }
 
+/// Claude reports an interrupt inconsistently, and `error_during_execution`
+/// also covers genuine failures, so that subtype only counts when the frame
+/// carries no failure of its own. Callers must already know a stop was sent.
+fn result_confirms_interrupt(object: &Map<String, Value>) -> bool {
+    let field = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if matches!(
+        field("terminal_reason"),
+        Some("aborted_tools" | "aborted_streaming" | "interrupted")
+    ) {
+        return true;
+    }
+    field("subtype") == Some("error_during_execution")
+        && field("result").is_none()
+        && object
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+}
+
 fn map_result_usage(object: &Map<String, Value>) -> Option<Value> {
     let usage = object
         .get("usage")
@@ -882,6 +1003,11 @@ fn stream_event_loop(context: StreamLoopContext) {
                     false,
                 );
                 let _ = context.traffic_tx.send(traffic);
+                if let Ok(mut state) = context.state.lock() {
+                    if let Some(active) = state.active.as_mut() {
+                        active.saw_frame = true;
+                    }
+                }
                 if let Err(message) = handle_stdout_frame(&context, frame) {
                     mark_protocol_fatal(&context, message);
                     break;
@@ -1072,6 +1198,15 @@ fn handle_user(context: &StreamLoopContext, object: &Map<String, Value>) -> Resu
     emit_claude_image_candidates(context, collect_frame_images("user", object))
 }
 
+fn result_error_value(object: &Map<String, Value>) -> Value {
+    json!({
+        "is_error": object.get("is_error"),
+        "subtype": object.get("subtype"),
+        "terminal_reason": object.get("terminal_reason"),
+        "result": object.get("result"),
+    })
+}
+
 fn handle_result(context: &StreamLoopContext, object: &Map<String, Value>) -> Result<(), String> {
     emit_claude_image_candidates(context, collect_frame_images("result", object))?;
     let result_session_id = extract_session_id(object);
@@ -1090,17 +1225,9 @@ fn handle_result(context: &StreamLoopContext, object: &Map<String, Value>) -> Re
         })
         .unwrap_or(if success { "success" } else { "error" })
         .to_string();
-    let error = if success {
-        None
-    } else {
-        Some(json!({
-            "is_error": object.get("is_error"),
-            "subtype": object.get("subtype"),
-            "terminal_reason": object.get("terminal_reason"),
-            "result": object.get("result"),
-        }))
-    };
+    let error = (!success).then(|| result_error_value(object));
     let usage = map_result_usage(object);
+    let confirms_interrupt = result_confirms_interrupt(object);
 
     let (active, session_id) = {
         let mut state = context
@@ -1164,13 +1291,24 @@ fn handle_result(context: &StreamLoopContext, object: &Map<String, Value>) -> Re
                     usage,
                 });
             }
-            let _ = context.event_tx.send(ClaudeRuntimeEvent::TurnCompleted {
-                local_turn_id: Some(local_turn_id),
-                status,
-                success,
-                error,
-                session_id: Some(session_id),
-            });
+            let interrupted = active.stop_request_id.is_some() && !success && confirms_interrupt;
+            let event = if interrupted {
+                ClaudeRuntimeEvent::TurnInterrupted {
+                    local_turn_id,
+                    status,
+                    error: result_error_value(object),
+                    session_id: Some(session_id),
+                }
+            } else {
+                ClaudeRuntimeEvent::TurnCompleted {
+                    local_turn_id: Some(local_turn_id),
+                    status,
+                    success,
+                    error,
+                    session_id: Some(session_id),
+                }
+            };
+            let _ = context.event_tx.send(event);
         }
     }
     Ok(())

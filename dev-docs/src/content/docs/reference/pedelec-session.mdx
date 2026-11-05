@@ -118,6 +118,45 @@ The SDK does not trim or require non-empty text; applications should validate co
 
 Common errors: `SESSION_BUSY`, `SESSION_ENDED`, `SEND_TEXT_FAILED`, `SESSION_ERROR`, and transport/provider errors.
 
+## `stop()`
+
+```ts
+stop(): Promise<void>
+```
+
+Stops the running user turn without ending the session. Stop is not `end()`: the session ID, provider conversation, Workspace, tools, and Skills all stay valid, and the same handle can send the next turn.
+
+```ts
+const running = session.sendText("Run the long task.");
+
+await session.stop();
+await running.catch((error) => {
+  if (error.code !== "TURN_INTERRUPTED") throw error;
+});
+
+await session.sendText("Continue from here.");
+```
+
+`stop()` resolves only after the provider has confirmed the stop and the session is `idle`, not when the request is accepted. It waits for at most 20 seconds.
+
+| When `stop()` is called | `stop()` | The turn's `sendText()` | Final status |
+| --- | --- | --- | --- |
+| Session is `idle` | Resolves; nothing is sent to the provider | None | `idle` |
+| A turn is running or waiting on a tool | Resolves after confirmation | Rejects with `TURN_INTERRUPTED` | `idle` |
+| The turn finishes before the stop lands | Resolves | Resolves normally | `idle` |
+| Only `prepare()` is running | Rejects with `SESSION_BUSY` | None | Unchanged |
+| The session ended, or `end()` is in progress or wins the race | Rejects with `SESSION_ENDED` | Rejects with the ending error | `ended` |
+| The provider fails for an unrelated reason | Rejects with that error | Rejects with that error | `error` |
+| The stop cannot be confirmed | Rejects, usually with `TURN_STOP_FAILED` | Rejects with the same error | `error` |
+
+A stopped turn does not trigger `onError()`. Repeated calls for one turn share a single stop.
+
+Stop does not roll anything back. Files already written and external requests already made stay as they are, so reconcile application state before retrying. Once a stop is confirmed, no new tool starts and the turn leaves no running process behind.
+
+When a stop cannot be confirmed, the turn may still be running, so the session reports `error` and does not accept new turns. Call `end()` and create a new session. If the provider shares a runtime process, Pedelec may also retire that process, which fails other sessions on it.
+
+Common errors: `SESSION_BUSY`, `SESSION_ENDED`, `TURN_STOP_FAILED`, `STOP_SESSION_FAILED`, and transport/provider errors.
+
 ## `uploadAsset()`
 
 ```ts

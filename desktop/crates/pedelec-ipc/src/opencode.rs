@@ -1,12 +1,13 @@
 use crate::{record_protocol_traffic, PersistentRuntimeDispatcher};
 use pedelec_core::{
     build_persistent_user_prompt_with_bootstrap, error_codes, PedelecError,
-    PersistentProviderSessionIntent, PersistentRuntimeOperation, ProviderArtifactInput,
-    ProviderArtifactKind, ProviderArtifactPayload, ProviderArtifactSource, ProviderCode,
-    ProviderRuntimeDiagnostic, ProviderRuntimeEvent, SharedCoreRuntime,
+    PersistentProviderSessionIntent, PersistentProviderStopIntent, PersistentRuntimeOperation,
+    ProviderArtifactInput, ProviderArtifactKind, ProviderArtifactPayload, ProviderArtifactSource,
+    ProviderCode, ProviderRuntimeDiagnostic, ProviderRuntimeEvent, ProviderStopDispatch,
+    SharedCoreRuntime,
 };
 use pedelec_runtime::{
-    AcpArtifactSource, AcpAuthentication, AcpConfigOptionUpdate, AcpController,
+    AcpArtifactSource, AcpAuthentication, AcpCancelRequest, AcpConfigOptionUpdate, AcpController,
     AcpExtensionRequestHandler, AcpPermissionDecision, AcpPermissionRequest, AcpRuntimeError,
     AcpRuntimeEvent, AcpSessionConfig, AcpTurnStatus, AcpWorkspacePermissionPolicy,
     ProviderRuntimeController, ProviderRuntimeOwner, RpcServerRequest, RuntimeRegistryError,
@@ -674,9 +675,63 @@ impl PersistentRuntimeDispatcher for AcpRuntimeDispatcher {
         }
         result
     }
+
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        if self.selection.is_none() && self.program_override.is_none() {
+            return match self.router.bound(&intent.thread_id) {
+                Some(child) => child.stop_generation_turn(intent),
+                None => Ok(ProviderStopDispatch::NotReady),
+            };
+        }
+        self.stop_generation_turn(intent)
+    }
+
+    fn abandon_stop(&self, intent: &PersistentProviderStopIntent, _error: &PedelecError) {
+        if self.selection.is_none() && self.program_override.is_none() {
+            if let Some(child) = self.router.bound(&intent.thread_id) {
+                child.abandon_generation_stop();
+            }
+            return;
+        }
+        self.abandon_generation_stop();
+    }
 }
 
 impl AcpRuntimeDispatcher {
+    fn stop_generation_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        let Some(controller) = self.any_controller() else {
+            return Ok(ProviderStopDispatch::NotReady);
+        };
+        match controller.request_cancel(&intent.thread_id, &intent.local_turn_id) {
+            Ok(AcpCancelRequest::NotReady) => Ok(ProviderStopDispatch::NotReady),
+            Ok(AcpCancelRequest::Requested) => Ok(ProviderStopDispatch::Requested),
+            Err(error) => Err(acp_error(
+                error,
+                Some(&controller),
+                Some(&intent.thread_id),
+                intent.provider_session_id.as_deref(),
+                intent.active_provider_turn_id.as_deref(),
+                "stop",
+                self.provider,
+            )),
+        }
+    }
+
+    /// A cancel with no terminal may leave the prompt running, and the
+    /// generation is shared, so it is retired. Its disconnect event fails the
+    /// other threads bound to it.
+    fn abandon_generation_stop(&self) {
+        if let Some(controller) = self.any_controller() {
+            controller.retire_for_protocol_error();
+        }
+    }
+
     fn dispatch_generation(
         &self,
         operation: PersistentRuntimeOperation,
@@ -888,6 +943,17 @@ impl OpenCodeRuntimeDispatcher {
 }
 
 impl PersistentRuntimeDispatcher for OpenCodeRuntimeDispatcher {
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        self.inner.stop_turn(intent)
+    }
+
+    fn abandon_stop(&self, intent: &PersistentProviderStopIntent, error: &PedelecError) {
+        self.inner.abandon_stop(intent, error);
+    }
+
     fn dispatch(&self, operation: PersistentRuntimeOperation) -> Result<(), PedelecError> {
         self.inner.dispatch(operation)
     }
@@ -933,6 +999,17 @@ impl CursorRuntimeDispatcher {
 }
 
 impl PersistentRuntimeDispatcher for CursorRuntimeDispatcher {
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        self.inner.stop_turn(intent)
+    }
+
+    fn abandon_stop(&self, intent: &PersistentProviderStopIntent, error: &PedelecError) {
+        self.inner.abandon_stop(intent, error);
+    }
+
     fn dispatch(&self, operation: PersistentRuntimeOperation) -> Result<(), PedelecError> {
         self.inner.dispatch(operation)
     }
@@ -1872,6 +1949,7 @@ fn handle_event_scoped(
                 },
             );
             let success = status == AcpTurnStatus::Completed;
+            let interrupted = status == AcpTurnStatus::Interrupted;
             let mapped = (!success).then(|| {
                 let mut details = json!({
                     "provider": provider.code(),
@@ -1895,11 +1973,18 @@ fn handle_event_scoped(
             });
             reduce(
                 runtime,
-                ProviderRuntimeEvent::TurnCompleted {
-                    thread_id: pedelec_thread_id,
-                    provider_turn_id: Some(local_turn_id),
-                    success,
-                    error: mapped,
+                match mapped {
+                    Some(error) if interrupted => ProviderRuntimeEvent::TurnInterrupted {
+                        thread_id: pedelec_thread_id,
+                        provider_turn_id: Some(local_turn_id),
+                        error,
+                    },
+                    error => ProviderRuntimeEvent::TurnCompleted {
+                        thread_id: pedelec_thread_id,
+                        provider_turn_id: Some(local_turn_id),
+                        success,
+                        error,
+                    },
                 },
             );
         }
@@ -2320,6 +2405,8 @@ mod tests {
                 operation_id: "operation-1".into(),
                 kind: PendingProviderOperationKind::UserTurn,
                 started_at: now,
+                local_turn_id: None,
+                stop_requested: false,
             },
         );
 
@@ -2562,6 +2649,8 @@ mod tests {
                             operation_id: "test-operation".into(),
                             kind: PendingProviderOperationKind::UserTurn,
                             started_at: Utc::now(),
+                            local_turn_id: None,
+                            stop_requested: false,
                         },
                     );
                 }
@@ -2682,6 +2771,8 @@ mod tests {
                     operation_id: "cursor-config-test".into(),
                     kind: PendingProviderOperationKind::Prepare,
                     started_at: Utc::now(),
+                    local_turn_id: None,
+                    stop_requested: false,
                 },
             );
         }
@@ -2933,6 +3024,8 @@ mod tests {
                 operation_id: "test-operation".into(),
                 kind: PendingProviderOperationKind::Prepare,
                 started_at: Utc::now(),
+                local_turn_id: None,
+                stop_requested: false,
             },
         );
         let owner = ProviderRuntimeOwner::new();
@@ -2982,6 +3075,8 @@ mod tests {
                         operation_id: "test-operation".into(),
                         kind: PendingProviderOperationKind::UserTurn,
                         started_at: Utc::now(),
+                        local_turn_id: None,
+                        stop_requested: false,
                     },
                 );
             }
@@ -3112,6 +3207,8 @@ mod tests {
                         operation_id: "test-operation".into(),
                         kind: PendingProviderOperationKind::Prepare,
                         started_at: Utc::now(),
+                        local_turn_id: None,
+                        stop_requested: false,
                     },
                 );
             }
@@ -3150,6 +3247,8 @@ mod tests {
                         operation_id: "test-operation".into(),
                         kind: PendingProviderOperationKind::UserTurn,
                         started_at: Utc::now(),
+                        local_turn_id: None,
+                        stop_requested: false,
                     },
                 );
             }
@@ -3759,6 +3858,8 @@ mod tests {
                 operation_id: "test-operation".into(),
                 kind: PendingProviderOperationKind::Prepare,
                 started_at: Utc::now(),
+                local_turn_id: None,
+                stop_requested: false,
             },
         );
         let owner = ProviderRuntimeOwner::new();
@@ -3805,6 +3906,8 @@ mod tests {
                     operation_id: "test-operation".into(),
                     kind: PendingProviderOperationKind::UserTurn,
                     started_at: Utc::now(),
+                    local_turn_id: None,
+                    stop_requested: false,
                 },
             );
         }
@@ -3863,6 +3966,8 @@ mod tests {
                     operation_id: "test-operation-2".into(),
                     kind: PendingProviderOperationKind::UserTurn,
                     started_at: Utc::now(),
+                    local_turn_id: None,
+                    stop_requested: false,
                 },
             );
         }
@@ -4032,6 +4137,8 @@ mod tests {
                 operation_id: "test-operation".into(),
                 kind: PendingProviderOperationKind::Prepare,
                 started_at: Utc::now(),
+                local_turn_id: None,
+                stop_requested: false,
             },
         );
 
@@ -4078,6 +4185,8 @@ mod tests {
                         operation_id: "test-operation".into(),
                         kind: PendingProviderOperationKind::UserTurn,
                         started_at: Utc::now(),
+                        local_turn_id: None,
+                        stop_requested: false,
                     },
                 );
             }
@@ -4169,6 +4278,8 @@ mod tests {
                 operation_id: format!("operation-{turn_id}"),
                 kind: PendingProviderOperationKind::UserTurn,
                 started_at: Utc::now(),
+                local_turn_id: None,
+                stop_requested: false,
             },
         );
         drop(core);
@@ -4370,6 +4481,241 @@ mod tests {
             .unwrap();
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
             target
+        }
+    }
+
+    #[cfg(unix)]
+    struct StopFixture {
+        _temp: tempfile::TempDir,
+        runtime: SharedCoreRuntime,
+        owner: ProviderRuntimeOwner,
+        dispatcher: AcpRuntimeDispatcher,
+        session: PersistentProviderSessionIntent,
+        thread_id: String,
+        log: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl StopFixture {
+        fn new(provider: AcpProviderKind) -> Self {
+            let temp = tempdir().unwrap();
+            let workspace = temp.path().join("workspace");
+            fs::create_dir_all(&workspace).unwrap();
+            let log = temp.path().join("acp.jsonl");
+            let program = if provider.is_cursor() {
+                fake_cursor_program(temp.path())
+            } else {
+                fake_opencode_program(temp.path())
+            };
+            let runtime = Arc::new(Mutex::new(pedelec_core::CoreRuntime::new()));
+            let thread_id = format!("thread-{}-stop", provider.code());
+            {
+                let mut core = runtime.lock().unwrap();
+                let workspace_id = format!("workspace-{thread_id}");
+                core.register_workspace_for_test(&workspace_id, &workspace, WorkspaceKind::Custom)
+                    .unwrap();
+                core.thread_manager.insert_thread(
+                    ThreadState {
+                        runtime_full_access: false,
+                        runtime_authorization: None,
+                        thread_id: thread_id.clone(),
+                        provider: provider.provider_code(),
+                        effort_level: Some(EffortLevel::Default),
+                        effort_args: vec!["--model".into(), "fake/selected".into()],
+                        workspace_id,
+                        skills: vec![],
+                        status: ThreadStatus::Idle,
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                        sdk_origin: None,
+                    },
+                    ProviderSessionState {
+                        provider_session_id: None,
+                        active_provider_turn_id: None,
+                    },
+                );
+                core.tool_registry.insert(
+                    &thread_id,
+                    pedelec_core::ToolRegistry::from_tools_json_str(r#"{"tools":[]}"#).unwrap(),
+                );
+            }
+            let owner = ProviderRuntimeOwner::new();
+            let mut dispatcher = AcpRuntimeDispatcher::new_for_provider(
+                provider,
+                owner.clone(),
+                Arc::clone(&runtime),
+            )
+            .with_program_for_test(program)
+            .with_process_cwd_for_test(temp.path())
+            .with_env_for_test("FAKE_ACP_LOG", log.to_string_lossy())
+            .with_env_for_test("FAKE_ACP_WORKSPACE", workspace.to_string_lossy())
+            .with_env_for_test("FAKE_ACP_LOAD", "true");
+            if provider.is_cursor() {
+                dispatcher = dispatcher.with_env_for_test("FAKE_ACP_AUTH", "cursor_login");
+            }
+            let mut session = session_intent(&workspace, None);
+            session.thread_id = thread_id.clone();
+            session.provider = provider.provider_code();
+            Self {
+                _temp: temp,
+                runtime,
+                owner,
+                dispatcher,
+                session,
+                thread_id,
+                log,
+            }
+        }
+
+        fn send(&self, message: &str) {
+            let start = self
+                .runtime
+                .lock()
+                .unwrap()
+                .begin_send_text_intent(pedelec_core::SendTextInput {
+                    thread_id: self.thread_id.clone(),
+                    message: message.into(),
+                    operation_id: None,
+                })
+                .unwrap();
+            let PersistentRuntimeOperation::StartTurn { turn } = start.intent else {
+                panic!("expected a user turn");
+            };
+            self.dispatcher
+                .dispatch(PersistentRuntimeOperation::StartTurn {
+                    turn: PersistentProviderTurnIntent {
+                        session: PersistentProviderSessionIntent {
+                            provider_session_id: turn.session.provider_session_id.clone(),
+                            ..self.session.clone()
+                        },
+                        ..turn
+                    },
+                })
+                .unwrap();
+        }
+
+        fn stop(&self, timeout: Duration) {
+            crate::stop_test_support::request_stop(
+                &self.runtime,
+                Arc::new(self.dispatcher.clone()),
+                &self.thread_id,
+                timeout,
+            );
+        }
+
+        fn wait_for_prompt(&self, count: usize) {
+            self.wait_until(|| self.count("session/prompt") == count);
+        }
+
+        fn wait_for_status(&self, expected: ThreadStatus) {
+            self.wait_until(|| {
+                self.runtime.lock().unwrap().thread_status(&self.thread_id)
+                    == Some(expected.clone())
+            });
+        }
+
+        fn wait_until(&self, predicate: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline && !predicate() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(predicate(), "condition was not met before the timeout");
+        }
+
+        fn count(&self, method: &str) -> usize {
+            fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains(&format!("\"method\":\"{method}\"")))
+                .count()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_cancels_the_prompt_and_keeps_the_acp_session() {
+        for provider in [AcpProviderKind::OpenCode, AcpProviderKind::Cursor] {
+            let fixture = StopFixture::new(provider);
+            let events = fixture
+                .runtime
+                .lock()
+                .unwrap()
+                .subscribe_thread(pedelec_core::SubscribeThreadInput {
+                    thread_id: fixture.thread_id.clone(),
+                })
+                .unwrap();
+            fixture.send("wait-for-cancel");
+            fixture.wait_for_prompt(1);
+            fixture.stop(Duration::from_secs(5));
+            fixture.wait_for_status(ThreadStatus::Idle);
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (false, Some(error_codes::TURN_INTERRUPTED.to_string()))
+            );
+            assert_eq!(fixture.count("session/cancel"), 1);
+            let session = fixture
+                .runtime
+                .lock()
+                .unwrap()
+                .thread_manager
+                .provider_session_state(&fixture.thread_id)
+                .and_then(|state| state.provider_session_id.clone());
+            assert!(session.is_some());
+
+            fixture.send("second");
+            fixture.wait_for_prompt(2);
+            fixture.wait_for_status(ThreadStatus::Idle);
+            assert_eq!(fixture.count("session/new"), 1);
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (true, None)
+            );
+            let mut partial_finals = 0;
+            while let Ok(event) = events.try_recv() {
+                if matches!(
+                    event,
+                    pedelec_core::ThreadEvent::AssistantMessage { ref text, .. }
+                        if text == "before cancel"
+                ) {
+                    partial_finals += 1;
+                }
+            }
+            assert_eq!(partial_finals, 0, "a stopped turn has no final message");
+            let _ = fixture.owner.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_completion_beats_the_acp_cancel() {
+        for provider in [AcpProviderKind::OpenCode, AcpProviderKind::Cursor] {
+            let fixture = StopFixture::new(provider);
+            fixture.send("cancel-natural");
+            fixture.wait_for_prompt(1);
+            fixture.stop(Duration::from_secs(5));
+            fixture.wait_for_status(ThreadStatus::Idle);
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (true, None)
+            );
+            let _ = fixture.owner.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_without_a_prompt_terminal_fails_closed() {
+        for provider in [AcpProviderKind::OpenCode, AcpProviderKind::Cursor] {
+            let fixture = StopFixture::new(provider);
+            fixture.send("cancel-no-terminal");
+            fixture.wait_for_prompt(1);
+            fixture.stop(Duration::from_millis(400));
+            fixture.wait_for_status(ThreadStatus::Error);
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (false, Some(error_codes::TURN_STOP_FAILED.to_string()))
+            );
+            let _ = fixture.owner.shutdown();
         }
     }
 }

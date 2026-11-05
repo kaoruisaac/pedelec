@@ -7027,6 +7027,8 @@ mod tests {
                     operation_id: format!("test-operation-{thread_id}"),
                     kind: PendingProviderOperationKind::UserTurn,
                     started_at: now,
+                    local_turn_id: None,
+                    stop_requested: false,
                 },
             );
         }
@@ -8012,6 +8014,8 @@ mod tests {
                 operation_id: "runtime-running".into(),
                 kind: PendingProviderOperationKind::UserTurn,
                 started_at: chrono::Utc::now(),
+                local_turn_id: None,
+                stop_requested: false,
             },
         );
         runtime.pending_provider_operations.insert(
@@ -8020,6 +8024,8 @@ mod tests {
                 operation_id: "runtime-waiting".into(),
                 kind: PendingProviderOperationKind::UserTurn,
                 started_at: chrono::Utc::now(),
+                local_turn_id: None,
+                stop_requested: false,
             },
         );
         let waiting_tool_wait = match runtime
@@ -9167,6 +9173,506 @@ mod tests {
             DenoModuleUploadState::Uploading
         );
         fs::remove_file(temporary_path).unwrap();
+    }
+
+    fn stop_test_runtime(temp: &Path, thread_id: &str) -> (CoreRuntime, String, String) {
+        let mut runtime =
+            runtime_with_provider_thread(temp, thread_id, ProviderCode::Codex, None, None);
+        let start = runtime
+            .begin_send_text_intent(SendTextInput {
+                thread_id: thread_id.into(),
+                message: "long task".into(),
+                operation_id: Some("operation-stop".into()),
+            })
+            .unwrap();
+        let PersistentRuntimeOperation::StartTurn { turn } = start.intent else {
+            panic!("expected a user turn");
+        };
+        runtime
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnStarted {
+                thread_id: thread_id.into(),
+                provider_turn_id: "provider-turn".into(),
+            })
+            .unwrap();
+        (runtime, start.output.operation_id, turn.local_turn_id)
+    }
+
+    fn stop_input(thread_id: &str, expected: Option<&str>) -> StopThreadInput {
+        StopThreadInput {
+            thread_id: thread_id.into(),
+            expected_operation_id: expected.map(str::to_string),
+        }
+    }
+
+    fn interrupted_event(thread_id: &str, turn_id: &str) -> ProviderRuntimeEvent {
+        ProviderRuntimeEvent::TurnInterrupted {
+            thread_id: thread_id.into(),
+            provider_turn_id: Some(turn_id.into()),
+            error: PedelecError::new(error_codes::PROVIDER_REQUEST_FAILED, "turn interrupted"),
+        }
+    }
+
+    #[test]
+    fn stop_on_idle_is_a_no_op_without_a_provider_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_provider_thread(
+            temp.path(),
+            "thread_stop_idle",
+            ProviderCode::Codex,
+            None,
+            None,
+        );
+        let start = runtime
+            .begin_stop_thread(stop_input("thread_stop_idle", None))
+            .unwrap();
+        assert!(matches!(
+            start,
+            StopThreadStart::NoOp { output } if output.no_op && output.target_operation_id.is_none()
+        ));
+    }
+
+    #[test]
+    fn stop_rejects_prepare_and_ended_threads_without_changing_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_prepare";
+        let mut runtime =
+            runtime_with_provider_thread(temp.path(), thread_id, ProviderCode::Codex, None, None);
+        runtime
+            .begin_prepare_thread_intent(PrepareThreadInput {
+                thread_id: thread_id.into(),
+                operation_id: None,
+            })
+            .unwrap();
+        assert_eq!(
+            runtime
+                .begin_stop_thread(stop_input(thread_id, None))
+                .unwrap_err()
+                .code,
+            error_codes::THREAD_BUSY
+        );
+        assert_eq!(
+            runtime.thread_status(thread_id),
+            Some(ThreadStatus::Running)
+        );
+
+        runtime.thread_manager.thread_mut(thread_id).unwrap().status = ThreadStatus::Ended;
+        assert_eq!(
+            runtime
+                .begin_stop_thread(stop_input(thread_id, None))
+                .unwrap_err()
+                .code,
+            error_codes::THREAD_ENDED
+        );
+    }
+
+    #[test]
+    fn stopped_turn_settles_once_as_interrupted_and_stays_reusable() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_running";
+        let (mut runtime, operation_id, _) = stop_test_runtime(temp.path(), thread_id);
+        let events = runtime
+            .subscribe_thread(SubscribeThreadInput {
+                thread_id: thread_id.into(),
+            })
+            .unwrap();
+
+        let first = runtime
+            .begin_stop_thread(stop_input(thread_id, Some(&operation_id)))
+            .unwrap();
+        assert!(matches!(
+            first,
+            StopThreadStart::Stop { first_request: true, ref output, ref intent }
+                if !output.no_op
+                    && output.target_operation_id.as_deref() == Some(operation_id.as_str())
+                    && intent.active_provider_turn_id.as_deref() == Some("provider-turn")
+        ));
+        let repeated = runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap();
+        assert!(matches!(
+            repeated,
+            StopThreadStart::Stop {
+                first_request: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            runtime.thread_status(thread_id),
+            Some(ThreadStatus::Running)
+        );
+
+        runtime
+            .reduce_provider_runtime_event(interrupted_event(thread_id, "provider-turn"))
+            .unwrap();
+        assert_eq!(runtime.thread_status(thread_id), Some(ThreadStatus::Idle));
+        assert!(runtime
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnCompleted {
+                thread_id: thread_id.into(),
+                provider_turn_id: Some("provider-turn".into()),
+                success: true,
+                error: None,
+            })
+            .is_err());
+        assert!(runtime
+            .reduce_provider_runtime_event(interrupted_event(thread_id, "provider-turn"))
+            .is_err());
+
+        let emitted = collect_available_core_events(&events);
+        let terminals = emitted
+            .iter()
+            .filter_map(|event| match event {
+                ThreadEvent::OperationCompleted {
+                    success,
+                    error,
+                    operation_id,
+                    ..
+                } => Some((success, error, operation_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(terminals.len(), 1);
+        assert!(!terminals[0].0);
+        assert_eq!(
+            terminals[0].1.as_ref().unwrap().code,
+            error_codes::TURN_INTERRUPTED
+        );
+        assert_eq!(terminals[0].2, &operation_id);
+        assert!(!emitted
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::Error { .. })));
+
+        let snapshot = runtime
+            .thread_snapshot(SubscribeThreadInput {
+                thread_id: thread_id.into(),
+            })
+            .unwrap();
+        let completed = snapshot.last_completed_operation.unwrap();
+        assert_eq!(completed.operation_id, operation_id);
+        assert_eq!(completed.error.unwrap().code, error_codes::TURN_INTERRUPTED);
+        assert!(snapshot.active_operation.is_none());
+
+        runtime
+            .begin_send_text_intent(SendTextInput {
+                thread_id: thread_id.into(),
+                message: "continue".into(),
+                operation_id: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn natural_completion_beats_a_pending_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_natural";
+        let (mut runtime, operation_id, _) = stop_test_runtime(temp.path(), thread_id);
+        runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap();
+        runtime
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnCompleted {
+                thread_id: thread_id.into(),
+                provider_turn_id: Some("provider-turn".into()),
+                success: true,
+                error: None,
+            })
+            .unwrap();
+        assert_eq!(runtime.thread_status(thread_id), Some(ThreadStatus::Idle));
+        assert!(runtime
+            .last_completed_operations
+            .get(thread_id)
+            .is_some_and(|completed| completed.success));
+        assert!(runtime.stop_intent(thread_id, &operation_id).is_none());
+        assert!(matches!(
+            runtime
+                .begin_stop_thread(stop_input(thread_id, Some(&operation_id)))
+                .unwrap(),
+            StopThreadStart::NoOp { output } if output.target_operation_id.as_deref()
+                == Some(operation_id.as_str())
+        ));
+    }
+
+    #[test]
+    fn genuine_failure_with_a_pending_stop_stays_a_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_failure";
+        let (mut runtime, _, _) = stop_test_runtime(temp.path(), thread_id);
+        runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap();
+        runtime
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnCompleted {
+                thread_id: thread_id.into(),
+                provider_turn_id: Some("provider-turn".into()),
+                success: false,
+                error: Some(PedelecError::new(
+                    error_codes::PROVIDER_REQUEST_FAILED,
+                    "real failure",
+                )),
+            })
+            .unwrap();
+        assert_eq!(runtime.thread_status(thread_id), Some(ThreadStatus::Error));
+    }
+
+    #[test]
+    fn interrupted_terminal_without_a_stop_is_an_ordinary_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_interrupted_no_stop";
+        let (mut runtime, _, _) = stop_test_runtime(temp.path(), thread_id);
+        runtime
+            .reduce_provider_runtime_event(interrupted_event(thread_id, "provider-turn"))
+            .unwrap();
+        assert_eq!(runtime.thread_status(thread_id), Some(ThreadStatus::Error));
+        assert_eq!(
+            runtime
+                .last_completed_operations
+                .get(thread_id)
+                .and_then(|completed| completed.error.as_ref())
+                .map(|error| error.code.as_str()),
+            Some(error_codes::PROVIDER_REQUEST_FAILED)
+        );
+    }
+
+    #[test]
+    fn stale_expected_operation_cannot_interrupt_a_newer_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_stale";
+        let (mut runtime, first_operation, _) = stop_test_runtime(temp.path(), thread_id);
+        runtime
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnCompleted {
+                thread_id: thread_id.into(),
+                provider_turn_id: Some("provider-turn".into()),
+                success: true,
+                error: None,
+            })
+            .unwrap();
+        let next = runtime
+            .begin_send_text_intent(SendTextInput {
+                thread_id: thread_id.into(),
+                message: "newer".into(),
+                operation_id: Some("operation-newer".into()),
+            })
+            .unwrap();
+
+        assert!(matches!(
+            runtime
+                .begin_stop_thread(stop_input(thread_id, Some(&first_operation)))
+                .unwrap(),
+            StopThreadStart::NoOp { .. }
+        ));
+        assert_eq!(
+            runtime
+                .begin_stop_thread(stop_input(thread_id, Some("operation-unknown")))
+                .unwrap_err()
+                .code,
+            error_codes::THREAD_BUSY
+        );
+        assert!(runtime
+            .stop_intent(thread_id, &next.output.operation_id)
+            .is_none());
+    }
+
+    #[test]
+    fn stop_admitted_before_the_provider_turn_id_tracks_the_local_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_early";
+        let mut runtime =
+            runtime_with_provider_thread(temp.path(), thread_id, ProviderCode::Codex, None, None);
+        let start = runtime
+            .begin_send_text_intent(SendTextInput {
+                thread_id: thread_id.into(),
+                message: "early".into(),
+                operation_id: None,
+            })
+            .unwrap();
+        let PersistentRuntimeOperation::StartTurn { turn } = start.intent else {
+            panic!("expected a user turn");
+        };
+        let StopThreadStart::Stop { intent, .. } = runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap()
+        else {
+            panic!("expected a stop");
+        };
+        assert_eq!(intent.local_turn_id, turn.local_turn_id);
+        assert_eq!(
+            intent.active_provider_turn_id,
+            Some(turn.local_turn_id.clone())
+        );
+
+        runtime
+            .reduce_provider_runtime_event(ProviderRuntimeEvent::TurnStarted {
+                thread_id: thread_id.into(),
+                provider_turn_id: "provider-late".into(),
+            })
+            .unwrap();
+        let refreshed = runtime
+            .stop_intent(thread_id, &start.output.operation_id)
+            .unwrap();
+        assert_eq!(refreshed.local_turn_id, turn.local_turn_id);
+        assert_eq!(
+            refreshed.active_provider_turn_id.as_deref(),
+            Some("provider-late")
+        );
+    }
+
+    #[test]
+    fn interrupted_event_for_another_turn_does_not_settle_the_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_foreign";
+        let mut runtime = runtime_with_provider_thread(
+            temp.path(),
+            thread_id,
+            ProviderCode::OpenCode,
+            None,
+            None,
+        );
+        runtime
+            .begin_send_text_intent(SendTextInput {
+                thread_id: thread_id.into(),
+                message: "turn".into(),
+                operation_id: None,
+            })
+            .unwrap();
+        runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap();
+        assert!(runtime
+            .reduce_provider_runtime_event(interrupted_event(thread_id, "local_previous"))
+            .is_err());
+        assert_eq!(
+            runtime.thread_status(thread_id),
+            Some(ThreadStatus::Running)
+        );
+    }
+
+    #[test]
+    fn failed_stop_is_not_reusable_and_late_terminals_cannot_revive_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_failed";
+        let (mut runtime, operation_id, _) = stop_test_runtime(temp.path(), thread_id);
+        runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap();
+        assert!(runtime.fail_stop_thread(
+            thread_id,
+            &operation_id,
+            PedelecError::new(error_codes::TURN_STOP_FAILED, "not confirmed"),
+        ));
+        assert_eq!(runtime.thread_status(thread_id), Some(ThreadStatus::Error));
+        assert!(!runtime.fail_stop_thread(
+            thread_id,
+            &operation_id,
+            PedelecError::new(error_codes::TURN_STOP_FAILED, "again"),
+        ));
+        assert!(runtime
+            .reduce_provider_runtime_event(interrupted_event(thread_id, "provider-turn"))
+            .is_err());
+        assert_eq!(runtime.thread_status(thread_id), Some(ThreadStatus::Error));
+        assert_eq!(
+            runtime
+                .begin_send_text_intent(SendTextInput {
+                    thread_id: thread_id.into(),
+                    message: "must fail".into(),
+                    operation_id: None,
+                })
+                .unwrap_err()
+                .code,
+            error_codes::PROVIDER_COMMAND_FAILED
+        );
+    }
+
+    #[test]
+    fn end_takes_priority_over_a_pending_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "thread_stop_end";
+        let (mut runtime, operation_id, _) = stop_test_runtime(temp.path(), thread_id);
+        runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap();
+        runtime
+            .begin_end_thread(EndThreadInput {
+                thread_id: thread_id.into(),
+            })
+            .unwrap();
+        assert!(runtime.stop_intent(thread_id, &operation_id).is_none());
+        assert!(!runtime.fail_stop_thread(
+            thread_id,
+            &operation_id,
+            PedelecError::new(error_codes::TURN_STOP_FAILED, "late"),
+        ));
+        assert_eq!(
+            runtime
+                .begin_stop_thread(stop_input(thread_id, None))
+                .unwrap_err()
+                .code,
+            error_codes::THREAD_BUSY
+        );
+        runtime.finish_end_thread(thread_id).unwrap();
+        assert!(runtime
+            .reduce_provider_runtime_event(interrupted_event(thread_id, "provider-turn"))
+            .is_err());
+        assert_eq!(runtime.thread_status(thread_id), Some(ThreadStatus::Ended));
+    }
+
+    #[test]
+    fn stop_fails_the_waiting_tool_and_rejects_new_tools() {
+        let thread_id = "thread_stop_tool";
+        let mut runtime = runtime_with_tool_thread(
+            thread_id,
+            ThreadStatus::Idle,
+            r#"{"tools":[{"name":"get_app_state","description":"Read state.","argsSchema":{"type":"object"}}]}"#,
+        );
+        runtime
+            .thread_manager
+            .provider_state_mut(thread_id)
+            .unwrap()
+            .active_provider_turn_id = Some("local_tool_turn".into());
+        runtime.thread_manager.thread_mut(thread_id).unwrap().status = ThreadStatus::Running;
+        runtime.pending_provider_operations.insert(
+            thread_id.into(),
+            PendingProviderOperation {
+                operation_id: "operation-tool".into(),
+                kind: PendingProviderOperationKind::UserTurn,
+                started_at: chrono::Utc::now(),
+                local_turn_id: Some("local_tool_turn".into()),
+                stop_requested: false,
+            },
+        );
+        let wait = match runtime
+            .begin_tool_call(ToolCallInput {
+                thread_id: thread_id.into(),
+                tool_name: "get_app_state".into(),
+                args: json!({}),
+            })
+            .unwrap()
+        {
+            ToolInvocationRegistration::Created(wait) => wait,
+            _ => panic!("expected a new tool request"),
+        };
+        assert_eq!(
+            runtime.thread_status(thread_id),
+            Some(ThreadStatus::WaitingToolResult)
+        );
+
+        runtime
+            .begin_stop_thread(stop_input(thread_id, None))
+            .unwrap();
+        match wait.result_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            ToolInvocationOutcome::CoreError(error) => {
+                assert_eq!(error.code, error_codes::TURN_INTERRUPTED);
+            }
+            other => panic!("expected a stop error, got {other:?}"),
+        }
+        assert_eq!(
+            runtime.thread_status(thread_id),
+            Some(ThreadStatus::Running)
+        );
+        let late = runtime.begin_tool_call(ToolCallInput {
+            thread_id: thread_id.into(),
+            tool_name: "get_app_state".into(),
+            args: json!({}),
+        });
+        assert!(matches!(late, Err(error) if error.code == error_codes::TURN_INTERRUPTED));
     }
 
     fn collect_available_core_events(event_rx: &mpsc::Receiver<ThreadEvent>) -> Vec<ThreadEvent> {

@@ -5,20 +5,22 @@ use pedelec_core::{
     CreateAssetUploadInput, CreateDenoModuleUploadInput, CreateThreadInput,
     CreateWorkspaceDenoModuleUploadInput, CreateWorkspaceFileDownloadInput,
     CreateWorkspaceFileUploadInput, DenoExecutionIntent, DenoRunInput, DenoRunOutput,
-    EndThreadInput, ListAssetsInput, PedelecError, PedelecSettings, PersistentRuntimeOperation,
-    PrepareThreadInput, PrepareThreadOutput, PrepareWorkspaceDenoModulesInput,
-    ProviderArtifactInput, ProviderArtifactKind, ProviderArtifactPayload, ProviderArtifactSource,
-    ProviderCode, ProviderProtocolTraffic, ProviderRuntimeDiagnostic, ResumeThreadInput,
-    SendTextInput, SharedCoreRuntime, SubmitToolResultInput, SubscribeThreadInput, ThreadEvent,
-    ThreadSubscription, ToolCallInput, ToolInvocationOutcome, ToolInvocationRegistration,
-    ToolInvocationWait, ToolSpecInput, UpdateSettingsInput, WorkspaceListInput, WorkspaceRunInput,
+    EndThreadInput, ListAssetsInput, PedelecError, PedelecSettings, PersistentProviderStopIntent,
+    PersistentRuntimeOperation, PrepareThreadInput, PrepareThreadOutput,
+    PrepareWorkspaceDenoModulesInput, ProviderArtifactInput, ProviderArtifactKind,
+    ProviderArtifactPayload, ProviderArtifactSource, ProviderCode, ProviderProtocolTraffic,
+    ProviderRuntimeDiagnostic, ProviderStopDispatch, ResumeThreadInput, SendTextInput,
+    SharedCoreRuntime, StopThreadInput, StopThreadOutput, StopThreadStart, SubmitToolResultInput,
+    SubscribeThreadInput, ThreadEvent, ThreadSubscription, ToolCallInput, ToolInvocationOutcome,
+    ToolInvocationRegistration, ToolInvocationWait, ToolSpecInput, UpdateSettingsInput,
+    WorkspaceListInput, WorkspaceRunInput,
 };
 use pedelec_runtime::{
-    CodexAppServerController, CodexApprovalPolicy, CodexReasoningEffort, CodexRuntimeError,
-    CodexRuntimeEvent, CodexRuntimeLaunchConfig, CodexSandboxMode, CodexSessionConfig,
-    CodexTurnConfig, CodexTurnSandboxPolicy, CodexTurnStatus, PedelecAgentServerController,
-    ProtocolTrafficRecord, ProviderRuntimeController, ProviderRuntimeOwner, RuntimeRegistryError,
-    CODEX_RUNTIME_KEY,
+    CodexAppServerController, CodexApprovalPolicy, CodexInterruptRequest, CodexReasoningEffort,
+    CodexRuntimeError, CodexRuntimeEvent, CodexRuntimeLaunchConfig, CodexSandboxMode,
+    CodexSessionConfig, CodexTurnConfig, CodexTurnSandboxPolicy, CodexTurnStatus,
+    PedelecAgentServerController, ProtocolTrafficRecord, ProviderRuntimeController,
+    ProviderRuntimeOwner, RuntimeRegistryError, CODEX_RUNTIME_KEY,
 };
 use pedelec_shared::paths::path_for_external_use;
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,45 @@ mod claude;
 mod opencode;
 mod pedelec_agent;
 mod selection;
+#[cfg(test)]
+pub(crate) mod stop_test_support {
+    use super::*;
+
+    pub(crate) fn request_stop(
+        runtime: &SharedCoreRuntime,
+        dispatcher: Arc<dyn PersistentRuntimeDispatcher>,
+        thread_id: &str,
+        timeout: Duration,
+    ) -> StopThreadOutput {
+        stop_thread_with_timeout(
+            Arc::clone(runtime),
+            dispatcher,
+            Arc::new(RejectDenoRuntimeDispatcher),
+            StopThreadInput {
+                thread_id: thread_id.to_string(),
+                expected_operation_id: None,
+            },
+            timeout,
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn last_terminal(
+        runtime: &SharedCoreRuntime,
+        thread_id: &str,
+    ) -> (bool, Option<String>) {
+        let snapshot = runtime
+            .lock()
+            .unwrap()
+            .thread_snapshot(SubscribeThreadInput {
+                thread_id: thread_id.to_string(),
+            })
+            .unwrap();
+        let completed = snapshot.last_completed_operation.unwrap();
+        (completed.success, completed.error.map(|error| error.code))
+    }
+}
+
 pub use antigravity::AntigravityRuntimeDispatcher;
 pub use claude::ClaudeRuntimeDispatcher;
 
@@ -173,12 +214,34 @@ const TOOL_CALL_REQUEST_IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(10);
 const TOOL_CALL_REQUEST_IDEMPOTENCY_MAX_ENTRIES: usize = 256;
 const TOOL_CALL_REQUEST_IDEMPOTENCY_MAX_BYTES: usize = 16 * MAX_CORE_IPC_MESSAGE_BYTES;
 const TOOL_CALL_REQUEST_IDEMPOTENCY_DELIVERY_ID_RESERVE_BYTES: usize = 256;
+const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The IPC layer owns dispatch orchestration, while the desktop runtime owns
 /// the persistent provider implementation. Implementations must enqueue or
 /// otherwise accept the semantic operation without requiring the Core mutex.
 pub trait PersistentRuntimeDispatcher: Send + Sync + 'static {
     fn dispatch(&self, operation: PersistentRuntimeOperation) -> Result<(), PedelecError>;
+
+    /// Asks the runtime bound to this turn to stop it, keeping the provider
+    /// session. Called without the Core lock and retried while it answers
+    /// `NotReady`, so implementations must send their control at most once
+    /// per turn. Success is never proof that the turn stopped: that comes
+    /// from the turn's own terminal event.
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        Err(PedelecError::with_details(
+            error_codes::PROVIDER_UNSUPPORTED,
+            "provider runtime cannot stop a turn",
+            serde_json::json!({ "provider": intent.provider, "threadId": intent.thread_id }),
+        ))
+    }
+
+    /// Stop could not be proven and Core has already failed the turn. Retire
+    /// whatever generation may still be running it.
+    fn abandon_stop(&self, _intent: &PersistentProviderStopIntent, _error: &PedelecError) {}
 
     /// Trusted provider lifecycle hooks share Core IPC with normal runtime
     /// requests but never identify a Pedelec thread in the Workspace file.
@@ -322,6 +385,33 @@ impl PersistentRuntimeDispatcher for ProviderRuntimeDispatcher {
             pedelec_core::ProviderCode::Cursor => self.cursor.dispatch(operation),
             pedelec_core::ProviderCode::Claude => self.claude.dispatch(operation),
             pedelec_core::ProviderCode::Ollama => self.pedelec_agent_ollama.dispatch(operation),
+        }
+    }
+
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        match intent.provider {
+            pedelec_core::ProviderCode::Codex => self.codex.stop_turn(intent),
+            pedelec_core::ProviderCode::Antigravity => self.antigravity.stop_turn(intent),
+            pedelec_core::ProviderCode::OpenCode => self.opencode.stop_turn(intent),
+            pedelec_core::ProviderCode::Cursor => self.cursor.stop_turn(intent),
+            pedelec_core::ProviderCode::Claude => self.claude.stop_turn(intent),
+            pedelec_core::ProviderCode::Ollama => self.pedelec_agent_ollama.stop_turn(intent),
+        }
+    }
+
+    fn abandon_stop(&self, intent: &PersistentProviderStopIntent, error: &PedelecError) {
+        match intent.provider {
+            pedelec_core::ProviderCode::Codex => self.codex.abandon_stop(intent, error),
+            pedelec_core::ProviderCode::Antigravity => self.antigravity.abandon_stop(intent, error),
+            pedelec_core::ProviderCode::OpenCode => self.opencode.abandon_stop(intent, error),
+            pedelec_core::ProviderCode::Cursor => self.cursor.abandon_stop(intent, error),
+            pedelec_core::ProviderCode::Claude => self.claude.abandon_stop(intent, error),
+            pedelec_core::ProviderCode::Ollama => {
+                self.pedelec_agent_ollama.abandon_stop(intent, error)
+            }
         }
     }
 
@@ -761,15 +851,23 @@ impl CodexRuntimeDispatcher {
                                 controller.process_id(),
                             ))
                         };
-                        if let Ok(mut core) = runtime.lock() {
-                            let _ = core.reduce_provider_runtime_event(
-                                pedelec_core::ProviderRuntimeEvent::TurnCompleted {
+                        let event = match error {
+                            Some(error) if status == CodexTurnStatus::Interrupted => {
+                                pedelec_core::ProviderRuntimeEvent::TurnInterrupted {
                                     thread_id: pedelec_thread_id,
                                     provider_turn_id,
-                                    success,
                                     error,
-                                },
-                            );
+                                }
+                            }
+                            error => pedelec_core::ProviderRuntimeEvent::TurnCompleted {
+                                thread_id: pedelec_thread_id,
+                                provider_turn_id,
+                                success,
+                                error,
+                            },
+                        };
+                        if let Ok(mut core) = runtime.lock() {
+                            let _ = core.reduce_provider_runtime_event(event);
                         }
                     }
                     CodexRuntimeEvent::ProtocolError {
@@ -960,9 +1058,66 @@ impl PersistentRuntimeDispatcher for CodexRuntimeDispatcher {
         }
         result
     }
+
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        if self.selection.is_none() && self.program_override.is_none() {
+            return match self.router.bound(&intent.thread_id) {
+                Some(child) => child.stop_generation_turn(intent),
+                None => Ok(ProviderStopDispatch::NotReady),
+            };
+        }
+        self.stop_generation_turn(intent)
+    }
+
+    fn abandon_stop(&self, intent: &PersistentProviderStopIntent, error: &PedelecError) {
+        if self.selection.is_none() && self.program_override.is_none() {
+            if let Some(child) = self.router.bound(&intent.thread_id) {
+                child.abandon_generation_stop(error);
+            }
+            return;
+        }
+        self.abandon_generation_stop(error);
+    }
 }
 
 impl CodexRuntimeDispatcher {
+    fn stop_generation_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        let controller = self.typed_controller.lock().unwrap().clone();
+        let Some(controller) = controller else {
+            return Ok(ProviderStopDispatch::NotReady);
+        };
+        match controller.request_interrupt(&intent.thread_id, &intent.local_turn_id) {
+            Ok(CodexInterruptRequest::NotReady) => Ok(ProviderStopDispatch::NotReady),
+            Ok(CodexInterruptRequest::Requested) => Ok(ProviderStopDispatch::Requested),
+            Err(error) => Err(codex_error_to_pedelec_with_context(
+                error,
+                Some(&controller),
+                &intent.thread_id,
+                intent.provider_session_id.as_deref(),
+                intent.active_provider_turn_id.as_deref(),
+                "stop",
+            )),
+        }
+    }
+
+    /// An unconfirmed interrupt may still be mutating the workspace, and every
+    /// thread on a generation shares its process, so the generation goes.
+    fn abandon_generation_stop(&self, error: &PedelecError) {
+        let Some(controller) = self.current_controller() else {
+            return;
+        };
+        controller.retire_for_protocol_error();
+        if let Ok(mut core) = self.core_runtime.lock() {
+            crate::selection::fail_bound_runtime(&mut core, &self.members, None, error.clone());
+        }
+    }
+
     fn dispatch_generation(
         &self,
         operation: PersistentRuntimeOperation,
@@ -2732,6 +2887,21 @@ fn handle_core_ipc_request_with_services(
             },
             Err(err) => error_response(&request.request_id, err),
         },
+        "stop_thread" => match decode_payload::<StopThreadInput>(&request) {
+            Ok(input) => match authorize_thread_request(&runtime, &request, &input.thread_id)
+                .and_then(|_| {
+                    stop_thread_with_dispatchers(
+                        runtime,
+                        Arc::clone(&persistent_dispatcher),
+                        Arc::clone(&deno_dispatcher),
+                        input,
+                    )
+                }) {
+                Ok(output) => ok_response(&request.request_id, serde_json::json!(output)),
+                Err(err) => error_response(&request.request_id, err),
+            },
+            Err(err) => error_response(&request.request_id, err),
+        },
         "abort_session_setup" => match decode_payload::<AbortSessionSetupInput>(&request) {
             Ok(input) => match authorize_abort_session_setup(&runtime, &request, &input.thread_id)
                 .and_then(|_| runtime.lock().unwrap().abort_session_setup(input))
@@ -3356,6 +3526,146 @@ pub fn end_thread_with_dispatchers(
         return Err(error);
     }
     runtime.lock().unwrap().finish_end_thread(&thread_id)
+}
+
+/// Admits a soft stop and returns its acknowledgement at once. The provider
+/// work runs on its own thread because it can block for seconds and an IPC
+/// connection serves one request at a time.
+pub fn stop_thread_with_dispatchers(
+    runtime: SharedCoreRuntime,
+    persistent_dispatcher: Arc<dyn PersistentRuntimeDispatcher>,
+    deno_dispatcher: Arc<dyn DenoRuntimeDispatcher>,
+    input: StopThreadInput,
+) -> Result<StopThreadOutput, PedelecError> {
+    stop_thread_with_timeout(
+        runtime,
+        persistent_dispatcher,
+        deno_dispatcher,
+        input,
+        STOP_CONFIRM_TIMEOUT,
+    )
+}
+
+#[doc(hidden)]
+pub fn stop_thread_with_timeout(
+    runtime: SharedCoreRuntime,
+    persistent_dispatcher: Arc<dyn PersistentRuntimeDispatcher>,
+    deno_dispatcher: Arc<dyn DenoRuntimeDispatcher>,
+    input: StopThreadInput,
+    timeout: Duration,
+) -> Result<StopThreadOutput, PedelecError> {
+    let start = runtime.lock().unwrap().begin_stop_thread(input)?;
+    let (output, intent, first_request) = match start {
+        StopThreadStart::NoOp { output } => return Ok(output),
+        StopThreadStart::Stop {
+            output,
+            intent,
+            first_request,
+        } => (output, intent, first_request),
+    };
+    if !first_request {
+        return Ok(output);
+    }
+    let worker_runtime = Arc::clone(&runtime);
+    let worker_intent = intent.clone();
+    let spawned = std::thread::Builder::new()
+        .name(format!("pedelec-stop-{}", intent.operation_id))
+        .spawn(move || {
+            run_stop_worker(
+                worker_runtime,
+                persistent_dispatcher,
+                deno_dispatcher,
+                worker_intent,
+                timeout,
+            )
+        });
+    if let Err(error) = spawned {
+        let error = stop_failure(&intent, format!("could not start stop worker: {error}"));
+        runtime.lock().unwrap().fail_stop_thread(
+            &intent.thread_id,
+            &intent.operation_id,
+            error.clone(),
+        );
+        return Err(error);
+    }
+    Ok(output)
+}
+
+/// Drives one stop to a proven terminal or a fail-closed error. The Core lock
+/// is held only to read the current target, never across provider work.
+fn run_stop_worker(
+    runtime: SharedCoreRuntime,
+    dispatcher: Arc<dyn PersistentRuntimeDispatcher>,
+    deno_dispatcher: Arc<dyn DenoRuntimeDispatcher>,
+    target: PersistentProviderStopIntent,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let mut requested = false;
+    deno_dispatcher.cancel_thread(&target.thread_id);
+    let timed_out_intent = loop {
+        let current = match runtime.lock() {
+            Ok(core) => core.stop_intent(&target.thread_id, &target.operation_id),
+            Err(_) => return,
+        };
+        let Some(intent) = current else {
+            return;
+        };
+        if !requested {
+            match dispatcher.stop_turn(&intent) {
+                Ok(ProviderStopDispatch::Requested) => {
+                    requested = true;
+                    // A run admitted just before the stop flag was set may
+                    // have registered after the first cancel.
+                    deno_dispatcher.cancel_thread(&target.thread_id);
+                }
+                Ok(ProviderStopDispatch::NotReady) => {}
+                Err(error) => {
+                    fail_stop(&runtime, dispatcher.as_ref(), &intent, error);
+                    return;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break intent;
+        }
+        std::thread::sleep(STOP_POLL_INTERVAL);
+    };
+    let error = stop_failure(
+        &timed_out_intent,
+        "provider did not confirm the stop before the deadline".to_string(),
+    );
+    fail_stop(&runtime, dispatcher.as_ref(), &timed_out_intent, error);
+}
+
+fn fail_stop(
+    runtime: &SharedCoreRuntime,
+    dispatcher: &dyn PersistentRuntimeDispatcher,
+    intent: &PersistentProviderStopIntent,
+    error: PedelecError,
+) {
+    let failed = match runtime.lock() {
+        Ok(mut core) => {
+            core.fail_stop_thread(&intent.thread_id, &intent.operation_id, error.clone())
+        }
+        Err(_) => false,
+    };
+    if failed {
+        dispatcher.abandon_stop(intent, &error);
+    }
+}
+
+fn stop_failure(intent: &PersistentProviderStopIntent, reason: String) -> PedelecError {
+    PedelecError::with_details(
+        error_codes::TURN_STOP_FAILED,
+        "provider turn could not be confirmed as stopped",
+        serde_json::json!({
+            "provider": intent.provider,
+            "threadId": intent.thread_id,
+            "operationId": intent.operation_id,
+            "reason": reason,
+        }),
+    )
 }
 
 fn dispatch_provider_execution(

@@ -20,6 +20,15 @@ On route, document, editor, or selection changes:
 
 Handlers already running need their own lifecycle checks; unregistering cannot stop them.
 
+## Stopping a turn
+
+`session.stop()` interrupts the running turn and keeps the session; `session.end()` finishes the session. Use `stop()` for a user-facing Stop action, then let the same handle send the next turn.
+
+- `stop()` resolves after the provider confirms the stop. The turn's `sendText()` rejects with `TURN_INTERRUPTED`, which is an expected outcome and does not reach `onError()`.
+- If the turn finishes first, `stop()` still resolves and `sendText()` resolves normally. While only `prepare()` runs, `stop()` rejects with `SESSION_BUSY`.
+- Stop does not roll back finished side effects. Reconcile application state before offering a retry.
+- If `stop()` rejects, the turn may still be running and the session stays in `error`. Do not send to it again: call `end()` and create a new session.
+
 ## End and cleanup
 
 All listener and handler registration methods return unsubscribe functions. Dispose them deterministically. If the application owns the session, unregister dependent bindings and then call `session.end()` at the chosen lifecycle boundary. Do not keep UI callbacks attached to an ended handle.

@@ -349,9 +349,18 @@ label {
 
 .send-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
-  align-items: end;
+}
+
+.send-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.send-actions button {
+  white-space: nowrap;
 }
 
 .tool-call[data-status="resolved"] {

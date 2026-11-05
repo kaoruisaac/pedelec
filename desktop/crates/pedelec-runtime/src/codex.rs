@@ -24,6 +24,7 @@ pub const CODEX_RUNTIME_KEY: &str = "codex";
 // A 100 MiB image expands to about 134 MiB as base64 inside one App Server frame.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 144 * 1024 * 1024;
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const INTERRUPT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexReasoningEffort {
@@ -294,6 +295,15 @@ pub enum CodexRuntimeEvent {
     },
 }
 
+/// Result of asking for a soft stop. Neither value proves the turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexInterruptRequest {
+    /// The turn has no provider id yet; ask again.
+    NotReady,
+    /// The interrupt was sent, or the turn is no longer active.
+    Requested,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexTurnStatus {
     Completed,
@@ -355,6 +365,7 @@ struct PendingTurn {
     provider_thread_id: String,
     local_turn_id: String,
     provider_turn_id: Option<String>,
+    interrupt_sent: bool,
     saw_evidence: bool,
     completed_assistant_items: HashSet<String>,
     completed_artifact_items: HashSet<String>,
@@ -425,6 +436,7 @@ impl SessionMappings {
                 provider_thread_id: provider_thread_id.to_string(),
                 local_turn_id: local_turn_id.to_string(),
                 provider_turn_id: None,
+                interrupt_sent: false,
                 saw_evidence: false,
                 completed_assistant_items: HashSet::new(),
                 completed_artifact_items: HashSet::new(),
@@ -985,6 +997,54 @@ impl CodexAppServerController {
             });
         }
         Ok(())
+    }
+
+    /// Sends one `turn/interrupt` for a soft stop and returns without waiting
+    /// for the terminal, which the event pump delivers. A rejected or
+    /// unanswered interrupt is not an error here: the turn may have finished
+    /// first, and only its `turn/completed` can say. The caller's deadline
+    /// covers the case where no terminal ever arrives. The session stays
+    /// subscribed and the shared runtime is left running.
+    pub fn request_interrupt(
+        &self,
+        pedelec_thread_id: &str,
+        local_turn_id: &str,
+    ) -> Result<CodexInterruptRequest, CodexRuntimeError> {
+        if !self.is_healthy() {
+            return Err(CodexRuntimeError::RuntimeDisconnected {
+                operation: "turn/interrupt".to_string(),
+                message: "Codex App Server runtime is not healthy".to_string(),
+            });
+        }
+        let (provider_thread_id, provider_turn_id) = {
+            let mut mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
+            let Some(pending) = mappings.pending_turns.get_mut(pedelec_thread_id) else {
+                return Ok(CodexInterruptRequest::NotReady);
+            };
+            if pending.local_turn_id != local_turn_id || pending.interrupt_sent {
+                return Ok(CodexInterruptRequest::Requested);
+            }
+            let Some(provider_turn_id) = pending.provider_turn_id.clone() else {
+                return Ok(CodexInterruptRequest::NotReady);
+            };
+            pending.interrupt_sent = true;
+            (pending.provider_thread_id.clone(), provider_turn_id)
+        };
+        match self.transport.request(
+            "turn/interrupt",
+            json!({
+                "threadId": provider_thread_id,
+                "turnId": provider_turn_id,
+            }),
+            self.control_timeout.min(INTERRUPT_ACK_TIMEOUT),
+        ) {
+            Ok(_)
+            | Err(RuntimeControllerError::Rpc(RpcError::Remote { .. }))
+            | Err(RuntimeControllerError::Rpc(RpcError::RequestTimeout { .. })) => {
+                Ok(CodexInterruptRequest::Requested)
+            }
+            Err(error) => Err(self.map_request_error("turn/interrupt", error)),
+        }
     }
 
     /// Unsubscribe a loaded provider thread. Unsubscribe is local cleanup,
@@ -2054,7 +2114,8 @@ while IFS= read -r line; do
     *'"method":"initialized"'*) if [ "${FAKE_CODEX_UNSUPPORTED_REQUEST:-}" = "1" ]; then printf '{"id":999,"method":"workspace/unknown","params":{"sentinel":"unsupported-server-request"}}\n'; fi ;;
     *'"method":"thread/start"'*) if [ "${FAKE_CODEX_STDERR:-}" = "1" ]; then printf 'fake Codex diagnostic\n' >&2; fi; counter=$((counter + 1)); printf '{"id":%s,"result":{"thread":{"id":"codex-thread-%s"}}}\n' "$id" "$counter" ;;
      *'"method":"thread/resume"'*) thread_id=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p'); if [ "${FAKE_CODEX_RESUME_USAGE:-}" = "1" ]; then printf '{"method":"thread/tokenUsage/updated","params":{"threadId":"%s","tokenUsage":{"total":{"totalTokens":123}}}}\n' "$thread_id"; fi; printf '{"id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$thread_id" ;;
-     *'"method":"turn/start"'*) turn_counter=$((turn_counter + 1)); thread_id=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p'); turn_id="provider-turn-$turn_counter"; item_id="item-$turn_counter"; printf '{"method":"turn/started","params":{"threadId":"%s","turn":{"id":"%s","status":"inProgress"}}}\n' "$thread_id" "$turn_id"; printf '{"method":"item/agentMessage/delta","params":{"threadId":"%s","turnId":"%s","itemId":"%s","delta":"hello"}}\n' "$thread_id" "$turn_id" "$item_id"; printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","status":"completed","items":[{"id":"%s","type":"agentMessage","text":"hello"}]}}}\n' "$thread_id" "$turn_id" "$item_id"; printf '{"id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$turn_id" ;;
+     *'"method":"turn/interrupt"'*) thread_id=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p'); turn_id=$(printf '%s' "$line" | sed -n 's/.*"turnId":"\([^"]*\)".*/\1/p'); printf '{"id":%s,"result":{}}\n' "$id"; case "${FAKE_CODEX_INTERRUPT_MODE:-interrupted}" in interrupted) printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","status":"interrupted","items":[]}}}\n' "$thread_id" "$turn_id" ;; natural) printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","status":"completed","items":[]}}}\n' "$thread_id" "$turn_id" ;; esac ;;
+     *'"method":"turn/start"'*) turn_counter=$((turn_counter + 1)); thread_id=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p'); turn_id="provider-turn-$turn_counter"; item_id="item-$turn_counter"; printf '{"method":"turn/started","params":{"threadId":"%s","turn":{"id":"%s","status":"inProgress"}}}\n' "$thread_id" "$turn_id"; if [ "${FAKE_CODEX_HOLD_TURNS:-}" = "1" ]; then printf '{"id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$turn_id"; continue; fi; printf '{"method":"item/agentMessage/delta","params":{"threadId":"%s","turnId":"%s","itemId":"%s","delta":"hello"}}\n' "$thread_id" "$turn_id" "$item_id"; printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","status":"completed","items":[{"id":"%s","type":"agentMessage","text":"hello"}]}}}\n' "$thread_id" "$turn_id" "$item_id"; printf '{"id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$turn_id" ;;
     *'"error":'*) : ;;
     *) printf '{"id":%s,"result":{}}\n' "$id" ;;
   esac
@@ -3315,5 +3376,222 @@ done
             config.validate(),
             Err(CodexRuntimeError::Protocol { operation, .. }) if operation == "session-config"
         ));
+    }
+
+    #[cfg(unix)]
+    fn held_turn_controller(
+        fixture: &FakeAppServer,
+        interrupt_mode: &str,
+    ) -> (
+        Arc<CodexAppServerController>,
+        CodexTurnConfig,
+        CodexSessionResult,
+        CodexSessionResult,
+    ) {
+        let launch = fixture
+            .launch_config()
+            .with_env("FAKE_CODEX_HOLD_TURNS", "1")
+            .with_env("FAKE_CODEX_INTERRUPT_MODE", interrupt_mode);
+        let controller = CodexAppServerController::spawn(launch).unwrap();
+        let session = CodexSessionConfig {
+            model: None,
+            effort: None,
+            cwd: fixture._directory.path().to_path_buf(),
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox: CodexSandboxMode::ReadOnly,
+            developer_instructions: "instructions".into(),
+            config: HashMap::new(),
+        };
+        let first = controller
+            .ensure_session("pedelec-a", None, &session)
+            .unwrap();
+        let second = controller
+            .ensure_session("pedelec-b", None, &session)
+            .unwrap();
+        let turn = CodexTurnConfig {
+            input: "long".into(),
+            cwd: fixture._directory.path().to_path_buf(),
+            model: None,
+            effort: None,
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_policy: CodexTurnSandboxPolicy::DangerFullAccess,
+        };
+        (controller, turn, first, second)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_turn_terminal(
+        controller: &CodexAppServerController,
+    ) -> (String, Option<String>, CodexTurnStatus) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(CodexRuntimeEvent::TurnCompleted {
+                pedelec_thread_id,
+                provider_turn_id,
+                status,
+                ..
+            }) = controller.recv_event_timeout(Duration::from_millis(100))
+            {
+                return (pedelec_thread_id, provider_turn_id, status);
+            }
+        }
+        panic!("no terminal event arrived");
+    }
+
+    #[cfg(unix)]
+    fn wait_for_provider_turn(controller: &CodexAppServerController, thread_id: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if controller
+                .mappings
+                .lock()
+                .unwrap()
+                .pending_turns
+                .get(thread_id)
+                .is_some_and(|turn| turn.provider_turn_id.is_some())
+            {
+                return;
+            }
+            let _ = controller.recv_event_timeout(Duration::from_millis(10));
+        }
+        panic!("provider turn id was never assigned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn soft_interrupt_targets_one_turn_and_keeps_the_shared_runtime() {
+        let fixture = FakeAppServer::new();
+        let (controller, turn, first, second) = held_turn_controller(&fixture, "interrupted");
+        controller
+            .start_turn("pedelec-a", &first.provider_thread_id, "local-a", &turn)
+            .unwrap();
+        controller
+            .start_turn("pedelec-b", &second.provider_thread_id, "local-b", &turn)
+            .unwrap();
+        wait_for_provider_turn(&controller, "pedelec-a");
+
+        assert_eq!(
+            controller
+                .request_interrupt("pedelec-a", "local-a")
+                .unwrap(),
+            CodexInterruptRequest::Requested
+        );
+        // Repeating is safe whether or not the terminal has landed yet.
+        controller
+            .request_interrupt("pedelec-a", "local-a")
+            .unwrap();
+        let (thread_id, provider_turn, status) = wait_for_turn_terminal(&controller);
+        assert_eq!(thread_id, "pedelec-a");
+        assert_eq!(provider_turn.as_deref(), Some("provider-turn-1"));
+        assert_eq!(status, CodexTurnStatus::Interrupted);
+
+        let frames = protocol_requests(&fixture);
+        let interrupts = frames
+            .iter()
+            .filter(|frame| frame["method"] == "turn/interrupt")
+            .collect::<Vec<_>>();
+        assert_eq!(interrupts.len(), 1);
+        assert_eq!(interrupts[0]["params"]["turnId"], "provider-turn-1");
+        assert_eq!(
+            interrupts[0]["params"]["threadId"],
+            first.provider_thread_id.as_str()
+        );
+        assert!(!frames
+            .iter()
+            .any(|frame| frame["method"] == "thread/unsubscribe"));
+
+        assert!(controller.is_healthy());
+        assert!(controller
+            .mappings
+            .lock()
+            .unwrap()
+            .pending_turns
+            .contains_key("pedelec-b"));
+        assert_eq!(
+            controller.loaded_provider_thread_id("pedelec-a").as_deref(),
+            Some(first.provider_thread_id.as_str())
+        );
+        controller
+            .start_turn("pedelec-a", &first.provider_thread_id, "local-a2", &turn)
+            .unwrap();
+        controller.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn soft_interrupt_waits_for_the_provider_turn_id() {
+        let fixture = FakeAppServer::new();
+        let (controller, _, first, _) = held_turn_controller(&fixture, "interrupted");
+        assert_eq!(
+            controller
+                .request_interrupt("pedelec-a", "local-a")
+                .unwrap(),
+            CodexInterruptRequest::NotReady
+        );
+        controller
+            .mappings
+            .lock()
+            .unwrap()
+            .register_pending_turn("pedelec-a", &first.provider_thread_id, "local-a")
+            .unwrap();
+        assert_eq!(
+            controller
+                .request_interrupt("pedelec-a", "local-a")
+                .unwrap(),
+            CodexInterruptRequest::NotReady
+        );
+        assert!(!protocol_requests(&fixture)
+            .iter()
+            .any(|frame| frame["method"] == "turn/interrupt"));
+        controller.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_completion_answers_a_soft_interrupt_without_retiring_the_runtime() {
+        let fixture = FakeAppServer::new();
+        let (controller, turn, first, _) = held_turn_controller(&fixture, "natural");
+        controller
+            .start_turn("pedelec-a", &first.provider_thread_id, "local-a", &turn)
+            .unwrap();
+        wait_for_provider_turn(&controller, "pedelec-a");
+        controller
+            .request_interrupt("pedelec-a", "local-a")
+            .unwrap();
+        let (_, _, status) = wait_for_turn_terminal(&controller);
+        assert_eq!(status, CodexTurnStatus::Completed);
+        assert!(controller.is_healthy());
+        controller.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn soft_interrupt_ack_without_a_terminal_is_not_a_completion() {
+        let fixture = FakeAppServer::new();
+        let (controller, turn, first, _) = held_turn_controller(&fixture, "ack-only");
+        controller
+            .start_turn("pedelec-a", &first.provider_thread_id, "local-a", &turn)
+            .unwrap();
+        wait_for_provider_turn(&controller, "pedelec-a");
+        controller
+            .request_interrupt("pedelec-a", "local-a")
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(controller
+            .mappings
+            .lock()
+            .unwrap()
+            .pending_turns
+            .contains_key("pedelec-a"));
+        controller.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn protocol_requests(fixture: &FakeAppServer) -> Vec<Value> {
+        fs::read_to_string(&fixture.log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 }

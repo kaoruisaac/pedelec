@@ -1,3 +1,4 @@
+use super::cancellation::TurnCancellation;
 use super::conversation::{InferenceAttachment, NormalizedToolCall};
 use super::error::AgentError;
 use super::tools::AgentToolDefinition;
@@ -124,6 +125,17 @@ pub trait InferenceBackend: Send + Sync {
         request: InferenceRequest,
         sink: &mut dyn InferenceEventSink,
     ) -> Result<InferenceResult, AgentError>;
+
+    /// Backends that can abort in-flight I/O override this. The default only
+    /// lets the session notice a cancel once `infer` returns.
+    fn infer_cancellable(
+        &self,
+        request: InferenceRequest,
+        sink: &mut dyn InferenceEventSink,
+        _cancel: &TurnCancellation,
+    ) -> Result<InferenceResult, AgentError> {
+        self.infer(request, sink)
+    }
 }
 
 #[cfg(test)]

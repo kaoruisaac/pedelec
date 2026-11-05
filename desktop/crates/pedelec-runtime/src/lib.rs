@@ -19,19 +19,20 @@ mod worker;
 
 pub use antigravity::{
     AntigravityReasoningEffort, AntigravityRuntimeError, AntigravityRuntimeEvent,
-    AntigravityRuntimeLaunchConfig, AntigravityStreamController,
+    AntigravityRuntimeLaunchConfig, AntigravityStopOutcome, AntigravityStreamController,
     DEFAULT_ANTIGRAVITY_MAX_FRAME_BYTES,
 };
 pub use claude::{
-    ClaudeArtifactSource, ClaudeReasoningEffort, ClaudeRuntimeError, ClaudeRuntimeEvent,
-    ClaudeRuntimeLaunchConfig, ClaudeStreamController, DEFAULT_CLAUDE_MAX_FRAME_BYTES,
+    ClaudeArtifactSource, ClaudeInterruptRequest, ClaudeReasoningEffort, ClaudeRuntimeError,
+    ClaudeRuntimeEvent, ClaudeRuntimeLaunchConfig, ClaudeStreamController,
+    DEFAULT_CLAUDE_MAX_FRAME_BYTES,
 };
 pub use codex::{
-    CodexAppServerController, CodexApprovalPolicy, CodexReasoningEffort, CodexRuntimeError,
-    CodexRuntimeEvent, CodexRuntimeLaunchConfig, CodexSandboxMode, CodexSessionAttachment,
-    CodexSessionConfig, CodexSessionResult, CodexTurnConfig, CodexTurnSandboxPolicy,
-    CodexTurnStartResult, CodexTurnStatus, CODEX_RUNTIME_KEY, DEFAULT_CONTROL_TIMEOUT,
-    DEFAULT_MAX_FRAME_BYTES,
+    CodexAppServerController, CodexApprovalPolicy, CodexInterruptRequest, CodexReasoningEffort,
+    CodexRuntimeError, CodexRuntimeEvent, CodexRuntimeLaunchConfig, CodexSandboxMode,
+    CodexSessionAttachment, CodexSessionConfig, CodexSessionResult, CodexTurnConfig,
+    CodexTurnSandboxPolicy, CodexTurnStartResult, CodexTurnStatus, CODEX_RUNTIME_KEY,
+    DEFAULT_CONTROL_TIMEOUT, DEFAULT_MAX_FRAME_BYTES,
 };
 pub use deno::{
     build_deno_command_args, DenoRuntimeOwner, DenoRuntimePolicy, ManagedDenoRuntime,
@@ -44,12 +45,13 @@ pub use owner::{
     RuntimeLifecycle, RuntimeRegistryError,
 };
 pub use pedelec_agent::{
-    PedelecAgentCloseOutcome, PedelecAgentModelCapabilities, PedelecAgentRuntimeError,
-    PedelecAgentRuntimeEvent, PedelecAgentRuntimeLaunchConfig, PedelecAgentServerController,
-    PedelecAgentSessionAttachment, PedelecAgentSessionConfig, PedelecAgentSessionResult,
-    PedelecAgentTurnStartResult, PedelecAgentTurnStatus, DEFAULT_PEDELEC_AGENT_CONTROL_TIMEOUT,
-    DEFAULT_PEDELEC_AGENT_MAX_FRAME_BYTES, DEFAULT_PEDELEC_AGENT_SHUTDOWN_TIMEOUT,
-    PEDELEC_AGENT_PROTOCOL_VERSION, PEDELEC_AGENT_SERVER_NAME,
+    PedelecAgentCancelRequest, PedelecAgentCloseOutcome, PedelecAgentModelCapabilities,
+    PedelecAgentRuntimeError, PedelecAgentRuntimeEvent, PedelecAgentRuntimeLaunchConfig,
+    PedelecAgentServerController, PedelecAgentSessionAttachment, PedelecAgentSessionConfig,
+    PedelecAgentSessionResult, PedelecAgentTurnStartResult, PedelecAgentTurnStatus,
+    DEFAULT_PEDELEC_AGENT_CONTROL_TIMEOUT, DEFAULT_PEDELEC_AGENT_MAX_FRAME_BYTES,
+    DEFAULT_PEDELEC_AGENT_SHUTDOWN_TIMEOUT, PEDELEC_AGENT_PROTOCOL_VERSION,
+    PEDELEC_AGENT_SERVER_NAME,
 };
 pub use persistent_process::{
     ExitStatusSnapshot, PersistentProcess, PersistentProcessError, PersistentProcessSpec,
@@ -975,7 +977,7 @@ mod tests {
     }
 }
 pub use acp::{
-    AcpArtifactSource, AcpAuthentication, AcpConfigOptionUpdate, AcpController,
+    AcpArtifactSource, AcpAuthentication, AcpCancelRequest, AcpConfigOptionUpdate, AcpController,
     AcpExtensionRequestHandler, AcpLaunchConfig, AcpPermissionDecision, AcpPermissionRequest,
     AcpPermissionResolver, AcpRuntimeError, AcpRuntimeEvent, AcpSessionAttachment,
     AcpSessionConfig, AcpSessionOrigin, AcpTurnStatus, AcpWorkspacePermissionPolicy,

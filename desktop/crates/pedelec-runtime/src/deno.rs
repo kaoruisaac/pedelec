@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[path = "deno_process_tree.rs"]
-mod process_tree;
+pub(crate) mod process_tree;
 use process_tree::ManagedChild;
 
 pub const DEFAULT_DENO_EXECUTION_TIMEOUT: Duration = Duration::from_secs(60);

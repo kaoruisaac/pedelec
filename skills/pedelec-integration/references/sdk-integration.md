@@ -34,6 +34,7 @@ Use the installed `@kaoruisaac/pedelec` declarations as the API source of truth.
 - A tool timeout stops the SDK from waiting but does not stop browser JavaScript execution. Late side effects and result-submission failures remain possible.
 - `sessionId`, `turnId`, and `toolRequestId` are correlation identifiers, not authorization, lifecycle, or ownership proof.
 - Every mutation must validate application-owned identity, lifecycle / generation, current resource version, permission, ownership, and idempotency as relevant before changing state.
+- `session.stop()` ends a turn, not its finished side effects. Handle `TURN_INTERRUPTED` from `sendText()` as an expected outcome, and treat a rejected `stop()` as "the turn may still be running".
 - Do not blindly auto-retry a mutation after timeout, ambiguous transport failure, result-submission failure, or any event that may already have produced a side effect. Reconcile current state first.
 
 ## Guidance and boundaries

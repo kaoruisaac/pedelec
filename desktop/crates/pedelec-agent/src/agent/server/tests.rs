@@ -1220,6 +1220,145 @@ fn detached_sessions_do_not_leave_inflight_lock_entries() {
     h.shutdown();
 }
 
+fn cancel_turn(h: &mut Harness, thread_id: &str, session_id: &str, turn_id: &str) -> Value {
+    let id = h.request(
+        "turn/cancel",
+        json!({ "threadId": thread_id, "sessionId": session_id, "turnId": turn_id }),
+    );
+    h.wait_result(id)["result"].clone()
+}
+
+fn turn_status(frames: &[Value], turn_id: &str) -> Option<String> {
+    frames
+        .iter()
+        .find(|frame| frame["method"] == "turn/completed" && frame["params"]["turnId"] == turn_id)
+        .map(|frame| frame["params"]["status"].as_str().unwrap().to_string())
+}
+
+#[test]
+fn cancel_does_not_wait_for_a_turn_holding_the_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let hold = Hold::new();
+    let backend = ScriptedBackend::new(
+        tools_caps(),
+        vec![held_terminal("late", Arc::clone(&hold)), terminal("next")],
+    );
+    let mut h = start_server(&temp, backend);
+    h.initialize();
+    let opened = h.open_session("t1", None, "fake");
+    let session_id = opened["result"]["sessionId"].as_str().unwrap().to_string();
+    let start = h.request(
+        "turn/start",
+        json!({ "threadId": "t1", "sessionId": session_id, "turnId": "turn-1", "message": "hi" }),
+    );
+    h.wait_result(start);
+    hold.wait_started();
+
+    // The worker is inside inference with the session mutex held.
+    let cancelled = cancel_turn(&mut h, "t1", &session_id, "turn-1");
+    assert_eq!(cancelled["accepted"], true);
+    assert_eq!(cancelled["alreadyFinished"], false);
+    assert_eq!(turn_status(&h.snapshot(), "turn-1"), None);
+
+    hold.release();
+    let frames = h.wait_until(|frames| turn_status(frames, "turn-1").is_some());
+    assert_eq!(
+        turn_status(&frames, "turn-1").as_deref(),
+        Some("interrupted")
+    );
+    assert!(!frames
+        .iter()
+        .any(|frame| frame["method"] == "turn/assistant_message"
+            && frame["params"]["turnId"] == "turn-1"));
+
+    let next = h.request(
+        "turn/start",
+        json!({ "threadId": "t1", "sessionId": session_id, "turnId": "turn-2", "message": "again" }),
+    );
+    h.wait_result(next);
+    let frames = h.wait_until(|frames| turn_status(frames, "turn-2").is_some());
+    assert_eq!(turn_status(&frames, "turn-2").as_deref(), Some("completed"));
+    h.shutdown();
+}
+
+#[test]
+fn cancel_only_reaches_the_named_turn_of_the_named_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let first_hold = Hold::new();
+    let second_hold = Hold::new();
+    let backend = ScriptedBackend::new(
+        tools_caps(),
+        vec![
+            held_terminal("first", Arc::clone(&first_hold)),
+            held_terminal("second", Arc::clone(&second_hold)),
+        ],
+    );
+    let mut h = start_server(&temp, backend);
+    h.initialize();
+    let first = h.open_session("t1", None, "fake")["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = h.open_session("t2", None, "fake")["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let start = h.request(
+        "turn/start",
+        json!({ "threadId": "t1", "sessionId": first, "turnId": "turn-a", "message": "hi" }),
+    );
+    h.wait_result(start);
+    first_hold.wait_started();
+    let start = h.request(
+        "turn/start",
+        json!({ "threadId": "t2", "sessionId": second, "turnId": "turn-b", "message": "hi" }),
+    );
+    h.wait_result(start);
+    second_hold.wait_started();
+
+    let wrong = cancel_turn(&mut h, "t1", &first, "turn-b");
+    assert_eq!(wrong["accepted"], false);
+    assert_eq!(wrong["alreadyFinished"], true);
+    assert_eq!(
+        cancel_turn(&mut h, "t2", &second, "turn-b")["accepted"],
+        true
+    );
+
+    first_hold.release();
+    second_hold.release();
+    let frames = h.wait_until(|frames| {
+        turn_status(frames, "turn-a").is_some() && turn_status(frames, "turn-b").is_some()
+    });
+    assert_eq!(turn_status(&frames, "turn-a").as_deref(), Some("completed"));
+    assert_eq!(
+        turn_status(&frames, "turn-b").as_deref(),
+        Some("interrupted")
+    );
+    h.shutdown();
+}
+
+#[test]
+fn cancel_after_a_turn_finished_is_reported_as_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = ScriptedBackend::new(tools_caps(), vec![terminal("done")]);
+    let mut h = start_server(&temp, backend);
+    h.initialize();
+    let session_id = h.open_session("t1", None, "fake")["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let start = h.request(
+        "turn/start",
+        json!({ "threadId": "t1", "sessionId": session_id, "turnId": "turn-1", "message": "hi" }),
+    );
+    h.wait_result(start);
+    h.wait_until(|frames| turn_status(frames, "turn-1").is_some());
+    let cancelled = cancel_turn(&mut h, "t1", &session_id, "turn-1");
+    assert_eq!(cancelled["accepted"], false);
+    assert_eq!(cancelled["alreadyFinished"], true);
+    h.shutdown();
+}
+
 fn find_session_json(agent_home: PathBuf, session_id: &str) -> PathBuf {
     let sessions = agent_home.join("sessions");
     for year in std::fs::read_dir(&sessions).unwrap() {

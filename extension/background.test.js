@@ -1595,6 +1595,40 @@ test("subscription recovery after reactivation only resubscribes the closed thre
   assert.equal(background.getActiveThreadCount(), 2);
 });
 
+test("stop_session forwards the expected operation and returns Core's acknowledgement", async () => {
+  const chrome = createChrome();
+  const native = new MockPort();
+  chrome.nativePortQueue.push(native);
+  const background = createBackground(chrome, { disableReconnect: true });
+  background.start();
+  const sdk = connectExternal(chrome);
+
+  await createSdkSession(background, sdk, native, "thread_stop", false);
+  sdk.emit({
+    channelId: "channel_a",
+    requestId: "stop_turn",
+    type: "stop_session",
+    sessionId: "thread_stop",
+    expectedOperationId: "operation_stop",
+  });
+  await waitFor(() => native.sent.some((message) => message.type === "stop_thread"));
+  const request = native.sent.find((message) => message.type === "stop_thread");
+  assert.equal(request.threadId, "thread_stop");
+  assert.equal(request.expectedOperationId, "operation_stop");
+  assert.equal(native.sent.some((message) => message.type === "end_thread"), false);
+
+  await respondToNativeType(background, native, "stop_thread", {
+    threadId: "thread_stop",
+    noOp: false,
+    targetOperationId: "operation_stop",
+  });
+  await waitFor(() => sdk.sent.some((message) => message.requestId === "stop_turn"));
+  const response = sdk.sent.find((message) => message.requestId === "stop_turn");
+  assert.equal(response.ok, true);
+  assert.deepEqual(response.result, { noOp: false, targetOperationId: "operation_stop" });
+  assert.equal(background.getActiveThreadCount(), 1);
+});
+
 test("resume_session reattaches an ended thread without issuing Core resume", async () => {
   const chrome = createChrome();
   const native = new MockPort();

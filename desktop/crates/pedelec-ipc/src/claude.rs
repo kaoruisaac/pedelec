@@ -2,14 +2,15 @@ use crate::{record_protocol_traffic, PersistentRuntimeDispatcher};
 use pedelec_core::{
     build_persistent_prepare_prompt, error_codes,
     ClaudeReasoningEffort as CoreClaudeReasoningEffort, PedelecError, PersistentProviderEndIntent,
-    PersistentProviderSessionIntent, PersistentRuntimeOperation, ProviderArtifactInput,
-    ProviderArtifactKind, ProviderArtifactPayload, ProviderArtifactSource, ProviderCode,
-    ProviderRuntimeDiagnostic, ProviderRuntimeEvent, SharedCoreRuntime,
+    PersistentProviderSessionIntent, PersistentProviderStopIntent, PersistentRuntimeOperation,
+    ProviderArtifactInput, ProviderArtifactKind, ProviderArtifactPayload, ProviderArtifactSource,
+    ProviderCode, ProviderRuntimeDiagnostic, ProviderRuntimeEvent, ProviderStopDispatch,
+    SharedCoreRuntime,
 };
 use pedelec_runtime::{
-    ClaudeArtifactSource, ClaudeReasoningEffort, ClaudeRuntimeError, ClaudeRuntimeEvent,
-    ClaudeRuntimeLaunchConfig, ClaudeStreamController, ProviderRuntimeController,
-    ProviderRuntimeOwner, RuntimeRegistryError,
+    ClaudeArtifactSource, ClaudeInterruptRequest, ClaudeReasoningEffort, ClaudeRuntimeError,
+    ClaudeRuntimeEvent, ClaudeRuntimeLaunchConfig, ClaudeStreamController,
+    ProviderRuntimeController, ProviderRuntimeOwner, RuntimeRegistryError,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -366,6 +367,32 @@ impl PersistentRuntimeDispatcher for ClaudeRuntimeDispatcher {
             PersistentRuntimeOperation::EndSession { .. } => unreachable!(),
         }
     }
+
+    fn stop_turn(
+        &self,
+        intent: &PersistentProviderStopIntent,
+    ) -> Result<ProviderStopDispatch, PedelecError> {
+        let Some(controller) = self.current_controller(&intent.thread_id) else {
+            return Ok(ProviderStopDispatch::NotReady);
+        };
+        match controller.request_interrupt(&intent.local_turn_id) {
+            Ok(ClaudeInterruptRequest::NotReady) => Ok(ProviderStopDispatch::NotReady),
+            Ok(ClaudeInterruptRequest::Requested) => Ok(ProviderStopDispatch::Requested),
+            Err(error) => Err(controller_error(
+                error,
+                Some(&controller),
+                &intent.thread_id,
+                Some(&intent.local_turn_id),
+                "stop",
+            )),
+        }
+    }
+
+    fn abandon_stop(&self, intent: &PersistentProviderStopIntent, _error: &PedelecError) {
+        if let Some(controller) = self.current_controller(&intent.thread_id) {
+            controller.retire_after_failed_stop();
+        }
+    }
 }
 
 fn claude_launch_config(
@@ -562,6 +589,48 @@ fn handle_runtime_event(
                     provider_turn_id: local_turn_id,
                     success,
                     error: mapped_error,
+                });
+            }
+        }
+        ClaudeRuntimeEvent::TurnInterrupted {
+            local_turn_id,
+            status,
+            error,
+            session_id,
+        } => {
+            record_diagnostic(
+                runtime,
+                ProviderRuntimeDiagnostic::ProviderRuntimeTurnCompleted {
+                    provider: ProviderCode::Claude,
+                    runtime_generation: controller.generation(),
+                    process_id: controller.process_id(),
+                    thread_id: thread_id.to_string(),
+                    provider_thread_id: session_id.clone().unwrap_or_default(),
+                    provider_turn_id: Some(local_turn_id.clone()),
+                    status: status.clone(),
+                },
+            );
+            let error = PedelecError::with_details(
+                error_codes::PROVIDER_REQUEST_FAILED,
+                "Claude turn was interrupted",
+                json!({
+                    "provider": "claude",
+                    "operation": "turn",
+                    "stage": "interrupted",
+                    "threadId": thread_id,
+                    "providerSessionId": session_id,
+                    "providerTurnId": local_turn_id,
+                    "runtimeGeneration": controller.generation(),
+                    "processId": controller.process_id(),
+                    "status": status,
+                    "providerError": error,
+                }),
+            );
+            if let Ok(mut core) = runtime.lock() {
+                let _ = core.reduce_provider_runtime_event(ProviderRuntimeEvent::TurnInterrupted {
+                    thread_id: thread_id.to_string(),
+                    provider_turn_id: Some(local_turn_id),
+                    error,
                 });
             }
         }
@@ -1867,5 +1936,171 @@ mod tests {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
             target
         }
+    }
+
+    #[cfg(unix)]
+    struct StopFixture {
+        _temp: tempfile::TempDir,
+        runtime: SharedCoreRuntime,
+        owner: ProviderRuntimeOwner,
+        dispatcher: ClaudeRuntimeDispatcher,
+        thread_id: String,
+        stdin_log: PathBuf,
+        start_log: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl StopFixture {
+        fn running(message: &str) -> Self {
+            let temp = tempdir().unwrap();
+            let runtime = test_runtime(temp.path());
+            let owner = ProviderRuntimeOwner::new();
+            let stdin_log = temp.path().join("stdin.jsonl");
+            let start_log = temp.path().join("starts.log");
+            let dispatcher = test_dispatcher(
+                owner.clone(),
+                Arc::clone(&runtime),
+                temp.path(),
+                &stdin_log,
+                &start_log,
+            );
+            let thread_id = create_thread(&runtime, &temp.path().join("workspace"), "guidance");
+            dispatch_prepare(&dispatcher, &runtime, &thread_id);
+            wait_for_status(&runtime, &thread_id, ThreadStatus::Idle);
+            dispatch_turn(&dispatcher, &runtime, &thread_id, message);
+            Self {
+                _temp: temp,
+                runtime,
+                owner,
+                dispatcher,
+                thread_id,
+                stdin_log,
+                start_log,
+            }
+        }
+
+        fn stop(&self, timeout: Duration) {
+            crate::stop_test_support::request_stop(
+                &self.runtime,
+                Arc::new(self.dispatcher.clone()),
+                &self.thread_id,
+                timeout,
+            );
+        }
+
+        fn interrupts(&self) -> usize {
+            stdin_frames(&self.stdin_log)
+                .iter()
+                .filter(|frame| frame["request"]["subtype"] == "interrupt")
+                .count()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_interrupts_and_the_same_process_serves_the_next_turn() {
+        for marker in ["STOP_WAIT", "STOP_TERMINAL_FIRST", "STOP_ABORTED_TOOLS"] {
+            let fixture = StopFixture::running(marker);
+            let session = provider_session_id(&fixture.runtime, &fixture.thread_id);
+            fixture.stop(Duration::from_secs(5));
+            wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (false, Some(error_codes::TURN_INTERRUPTED.to_string())),
+                "{marker}"
+            );
+            assert_eq!(fixture.interrupts(), 1);
+
+            dispatch_turn(
+                &fixture.dispatcher,
+                &fixture.runtime,
+                &fixture.thread_id,
+                "next",
+            );
+            wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+            assert_eq!(
+                crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+                (true, None)
+            );
+            assert_eq!(
+                provider_session_id(&fixture.runtime, &fixture.thread_id),
+                session
+            );
+            assert_eq!(start_log_pids(&fixture.start_log).len(), 1);
+            let _ = fixture.owner.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn natural_success_beats_the_interrupt() {
+        let fixture = StopFixture::running("STOP_NATURAL");
+        fixture.stop(Duration::from_secs(5));
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+        assert_eq!(
+            crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+            (true, None)
+        );
+        let _ = fixture.owner.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn genuine_error_during_stop_is_not_reported_as_interrupted() {
+        let fixture = StopFixture::running("STOP_REAL_ERROR");
+        fixture.stop(Duration::from_secs(5));
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Error);
+        assert_eq!(
+            crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+            (
+                false,
+                Some(error_codes::PROVIDER_REQUEST_FAILED.to_string())
+            )
+        );
+        let _ = fixture.owner.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acknowledged_interrupt_without_a_terminal_fails_closed() {
+        let fixture = StopFixture::running("STOP_NO_TERMINAL");
+        fixture.stop(Duration::from_millis(400));
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Error);
+        assert_eq!(
+            crate::stop_test_support::last_terminal(&fixture.runtime, &fixture.thread_id),
+            (false, Some(error_codes::TURN_STOP_FAILED.to_string()))
+        );
+        wait_until(Duration::from_secs(5), || {
+            fixture
+                .dispatcher
+                .current_controller(&fixture.thread_id)
+                .is_none()
+        });
+        let _ = fixture.owner.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_one_session_leaves_another_claude_session_running() {
+        let fixture = StopFixture::running("STOP_WAIT");
+        let other = create_thread(
+            &fixture.runtime,
+            &fixture._temp.path().join("workspace-other"),
+            "guidance",
+        );
+        dispatch_turn(
+            &fixture.dispatcher,
+            &fixture.runtime,
+            &other,
+            "STOP_NO_TERMINAL",
+        );
+        fixture.stop(Duration::from_secs(5));
+        wait_for_status(&fixture.runtime, &fixture.thread_id, ThreadStatus::Idle);
+        assert_eq!(
+            fixture.runtime.lock().unwrap().thread_status(&other),
+            Some(ThreadStatus::Running)
+        );
+        assert!(fixture.dispatcher.current_controller(&other).is_some());
+        let _ = fixture.owner.shutdown();
     }
 }

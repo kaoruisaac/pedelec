@@ -139,6 +139,14 @@ function resumeOnce(id: string) {
 
 Clear or replace that guard deliberately when switching IDs.
 
+## Stop a turn
+
+```ts
+await session.stop();
+```
+
+`stop()` interrupts the running user turn and keeps the session, so the same handle can send the next turn. The turn's `sendText()` rejects with `TURN_INTERRUPTED`, and finished side effects are not rolled back. Use `end()` when the session itself is finished. See the [`stop()` reference](../../reference/pedelec-session/#stop) for every outcome.
+
 ## End a session
 
 ```ts

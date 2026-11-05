@@ -135,6 +135,9 @@ Provider-specific errors 可能描述 authentication、executable startup、mode
 | --- | --- | --- | --- |
 | `SESSION_BUSY` | 已有 active prepare/turn | 等待 `idle`，阻止 duplicate submit | Idle 後 |
 | `SESSION_ENDED` | Session 不再接受工作 | 建立或 resume 另一個 valid session | 同 handle 不可 |
+| `TURN_INTERRUPTED` | `session.stop()` 停止了這個 turn；session 為 `idle` 且可繼續使用 | 視為預期結果，不是失敗 | 可，送新的 turn |
+| `TURN_STOP_FAILED` | 無法確認已停止，turn 可能仍在執行 | 核對副作用、呼叫 `end()` 並建立新的 session | 此 session 不可 |
+| `STOP_SESSION_FAILED` | Stop 請求失敗且沒有更具體的 code | 先檢查 `session.getStatus()`；turn 可能仍在執行 | 確認狀態後 |
 | `THREAD_NOT_FOUND` | Core 已找不到 requested session ID | 移除 stale persistence，或建立另一個 session | 相同 missing ID 不可 |
 | `SESSION_ERROR` | Runtime 回報 error state | 顯示失敗，查看 provider/runtime detail | 需 deliberate recovery |
 | `PREPARE_FAILED` | Preparation request 的 SDK fallback code | 視情況繼續 normal send | 可 deliberate retry |

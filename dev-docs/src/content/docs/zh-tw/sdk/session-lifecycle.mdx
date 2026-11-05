@@ -140,6 +140,14 @@ function resumeOnce(id: string) {
 
 切換 ID 時再明確清除或替換 guard。
 
+## 停止 turn
+
+```ts
+await session.stop();
+```
+
+`stop()` 會中斷正在執行的 user turn 並保留 session，同一個 handle 可以繼續送下一個 turn。該 turn 的 `sendText()` 會 reject `TURN_INTERRUPTED`，已完成的副作用不會 rollback。Session 本身不再使用時才呼叫 `end()`。所有結果請見 [`stop()` reference](../../reference/pedelec-session/#stop)。
+
 ## End session
 
 ```ts

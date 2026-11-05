@@ -279,6 +279,15 @@ pub enum AcpTurnStatus {
     Interrupted,
 }
 
+/// Result of asking for a soft stop. Neither value proves the turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpCancelRequest {
+    /// The prompt is not registered yet; ask again.
+    NotReady,
+    /// `session/cancel` was sent, or the prompt already reached its terminal.
+    Requested,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpArtifactSource {
     ProviderArtifact,
@@ -430,6 +439,8 @@ struct AcpPendingTurn {
     messages: Vec<(String, String)>,
     update_revision: u64,
     response_received: bool,
+    /// Set by a soft stop only. End keeps its own detach-and-drain path.
+    stop_cancel_sent: bool,
     complete_messages: HashSet<String>,
     artifact_fingerprints: HashSet<String>,
     /// ACP tool-call ids observed on this turn. Identity is session-scoped, so
@@ -444,6 +455,7 @@ impl AcpPendingTurn {
             messages: Vec::new(),
             update_revision: 0,
             response_received: false,
+            stop_cancel_sent: false,
             complete_messages: HashSet::new(),
             artifact_fingerprints: HashSet::new(),
             tool_call_ids: HashSet::new(),
@@ -956,6 +968,48 @@ impl AcpController {
             .map_err(|error| request_error("session/cancel", error))
     }
 
+    /// Cancels the active prompt for a soft stop and keeps the session,
+    /// mapping and workspace policy attached. The prompt's `stopReason` is the
+    /// only proof of the outcome, so this never waits or drops the turn.
+    pub fn request_cancel(
+        &self,
+        pedelec_thread_id: &str,
+        local_turn_id: &str,
+    ) -> Result<AcpCancelRequest, AcpRuntimeError> {
+        if !self.is_healthy() {
+            return Err(AcpRuntimeError::RuntimeDisconnected {
+                operation: "session/cancel".to_string(),
+                message: format!("{} ACP runtime is not healthy", self.provider_label),
+            });
+        }
+        let provider_session_id = {
+            let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
+            let Some(provider_session_id) =
+                mappings.pedelec_to_provider.get(pedelec_thread_id).cloned()
+            else {
+                return Ok(AcpCancelRequest::NotReady);
+            };
+            let Some(turn) = mappings.pending_turns.get_mut(&provider_session_id) else {
+                return Ok(AcpCancelRequest::NotReady);
+            };
+            if turn.local_turn_id != local_turn_id
+                || turn.response_received
+                || turn.stop_cancel_sent
+            {
+                return Ok(AcpCancelRequest::Requested);
+            }
+            turn.stop_cancel_sent = true;
+            provider_session_id
+        };
+        self.transport
+            .notify(
+                "session/cancel",
+                json!({ "sessionId": provider_session_id }),
+            )
+            .map_err(|error| request_error("session/cancel", error))?;
+        Ok(AcpCancelRequest::Requested)
+    }
+
     /// Cancels an active prompt when possible and always removes the local
     /// attachment. Ending a Pedelec thread must not leave an ACP turn or
     /// workspace policy reachable by late provider callbacks.
@@ -1384,7 +1438,14 @@ impl AcpController {
             .map(|(_, text)| text)
             .collect::<String>();
         let sender = self.event_sender();
-        if !final_text.is_empty() {
+        // Fragments of a stopped turn were already streamed as deltas. Folding
+        // them into a final message would present them as a complete answer.
+        let stopped = turn.stop_cancel_sent
+            && matches!(
+                response.as_ref().map(|value| value.get("stopReason")),
+                Ok(Some(reason)) if reason == "cancelled"
+            );
+        if !final_text.is_empty() && !stopped {
             let _ = sender.send(AcpRuntimeEvent::AssistantMessage {
                 pedelec_thread_id: pedelec_thread_id.to_string(),
                 provider_session_id: provider_session_id.to_string(),

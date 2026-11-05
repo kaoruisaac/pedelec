@@ -304,6 +304,7 @@ fn native_message_to_core_request(
         "send_text"
         | "prepare_thread"
         | "end_thread"
+        | "stop_thread"
         | "resume_thread"
         | "subscribe_thread"
         | "thread_snapshot"
@@ -874,6 +875,19 @@ mod tests {
         .unwrap();
         assert_eq!(end.r#type, "end_thread");
         assert_eq!(end.payload.unwrap(), json!({ "threadId": "thread_1" }));
+
+        let stop = native_message_to_core_request(json!({
+            "type": "stop_thread",
+            "requestId": "req_stop",
+            "threadId": "thread_1",
+            "expectedOperationId": "operation_1"
+        }))
+        .unwrap();
+        assert_eq!(stop.r#type, "stop_thread");
+        assert_eq!(
+            stop.payload.unwrap(),
+            json!({ "threadId": "thread_1", "expectedOperationId": "operation_1" })
+        );
 
         let resume = native_message_to_core_request(json!({
             "type": "resume_thread",

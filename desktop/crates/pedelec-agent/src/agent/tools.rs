@@ -1,3 +1,4 @@
+use super::cancellation::{interrupted_error, TurnCancellation};
 use super::config::ToolHostConfig;
 use super::conversation::InferenceAttachment;
 use super::error::AgentError;
@@ -135,10 +136,25 @@ pub fn execute_tool(
 pub fn execute_tool_with_tavily(
     tool: &str,
     args: &Value,
+    session_id: &str,
+    sandbox: &Sandbox,
+    config: &ToolHostConfig,
+    tavily: Option<&mut TavilyRoundWrapper<'_>>,
+) -> Result<ToolExecutionResult, AgentError> {
+    let cancel = TurnCancellation::default();
+    execute_tool_cancellable(tool, args, session_id, sandbox, config, tavily, &cancel)
+}
+
+/// Helper processes end as soon as `cancel` fires. In-process tools are short,
+/// and web search is bounded by its request timeout, so those run to their end.
+pub fn execute_tool_cancellable(
+    tool: &str,
+    args: &Value,
     _session_id: &str,
     sandbox: &Sandbox,
     config: &ToolHostConfig,
     tavily: Option<&mut TavilyRoundWrapper<'_>>,
+    cancel: &TurnCancellation,
 ) -> Result<ToolExecutionResult, AgentError> {
     match tool {
         "fs.list_text_files" => {
@@ -191,7 +207,7 @@ pub fn execute_tool_with_tavily(
             })
         }
         "bash" => Ok(ToolExecutionResult {
-            content: bash_tool(args, config)?,
+            content: bash_tool(args, config, cancel)?,
             attachments: vec![],
         }),
         "web.search" => {
@@ -217,7 +233,11 @@ pub fn execute_tool_with_tavily(
     }
 }
 
-fn bash_tool(args: &Value, config: &ToolHostConfig) -> Result<Value, AgentError> {
+fn bash_tool(
+    args: &Value,
+    config: &ToolHostConfig,
+    cancel: &TurnCancellation,
+) -> Result<Value, AgentError> {
     let command = args
         .get("command")
         .and_then(Value::as_str)
@@ -253,7 +273,7 @@ fn bash_tool(args: &Value, config: &ToolHostConfig) -> Result<Value, AgentError>
             if let Some(runtime_file) = &config.core_runtime_file {
                 process.env("PEDELEC_CORE_IPC_RUNTIME_FILE", runtime_file);
             }
-            run_pedelec_cli_command(process, timeout_ms)
+            run_pedelec_cli_command(process, timeout_ms, cancel)
         }
         RestrictedCommand::PedelecDeno { stdin_mode } => {
             if stdin.is_some() && !stdin_mode {
@@ -279,7 +299,7 @@ fn bash_tool(args: &Value, config: &ToolHostConfig) -> Result<Value, AgentError>
             if let Some(runtime_file) = &config.core_runtime_file {
                 process.env("PEDELEC_CORE_IPC_RUNTIME_FILE", runtime_file);
             }
-            run_pedelec_deno_command(process, timeout_ms, stdin)
+            run_pedelec_deno_command(process, timeout_ms, stdin, cancel)
         }
     }
 }
@@ -527,14 +547,22 @@ fn validate_workspace_relative_entrypoint(entrypoint: &str) -> Result<(), AgentE
     Ok(())
 }
 
-fn run_pedelec_cli_command(mut command: Command, timeout_ms: u64) -> Result<Value, AgentError> {
-    let timed_output = run_command_with_timeout(&mut command, timeout_ms, None).map_err(|err| {
-        AgentError::with_details(
-            "PEDELEC_CLI_FAILED",
-            "Failed to execute pedelec-cli",
-            serde_json::json!({ "error": err.to_string() }),
-        )
-    })?;
+fn run_pedelec_cli_command(
+    mut command: Command,
+    timeout_ms: u64,
+    cancel: &TurnCancellation,
+) -> Result<Value, AgentError> {
+    let timed_output =
+        run_command_with_timeout(&mut command, timeout_ms, None, cancel).map_err(|err| {
+            AgentError::with_details(
+                "PEDELEC_CLI_FAILED",
+                "Failed to execute pedelec-cli",
+                serde_json::json!({ "error": err.to_string() }),
+            )
+        })?;
+    if timed_output.cancelled {
+        return Err(interrupted_error());
+    }
     let output = timed_output.output;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -573,15 +601,19 @@ fn run_pedelec_deno_command(
     mut command: Command,
     timeout_ms: u64,
     stdin: Option<&str>,
+    cancel: &TurnCancellation,
 ) -> Result<Value, AgentError> {
     let timed_output =
-        run_command_with_timeout(&mut command, timeout_ms, stdin).map_err(|err| {
+        run_command_with_timeout(&mut command, timeout_ms, stdin, cancel).map_err(|err| {
             AgentError::with_details(
                 "PEDELEC_DENO_FAILED",
                 "Failed to execute pedelec-ts-runtime",
                 serde_json::json!({ "error": err.to_string() }),
             )
         })?;
+    if timed_output.cancelled {
+        return Err(interrupted_error());
+    }
     let output = timed_output.output;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -619,13 +651,50 @@ fn run_pedelec_deno_command(
 struct TimedOutput {
     output: Output,
     timed_out: bool,
+    cancelled: bool,
+}
+
+/// Gives the helper its own process group, so a cancel can end anything it
+/// started as well.
+#[cfg(unix)]
+fn isolate_helper_process_tree(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn isolate_helper_process_tree(_command: &mut Command) {}
+
+#[cfg(unix)]
+fn kill_helper_process_tree(child: &mut Child) {
+    // The group leader is unreaped until `wait_with_output`, so the PGID still
+    // belongs to this helper.
+    if unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) } == -1 {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(windows)]
+fn kill_helper_process_tree(child: &mut Child) {
+    let killed_tree = Command::new("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !killed_tree {
+        let _ = child.kill();
+    }
 }
 
 fn run_command_with_timeout(
     command: &mut Command,
     timeout_ms: u64,
     stdin: Option<&str>,
+    cancel: &TurnCancellation,
 ) -> Result<TimedOutput, io::Error> {
+    isolate_helper_process_tree(command);
     let mut child = command.spawn()?;
     let stdin_writer = match spawn_stdin_writer(&mut child, stdin) {
         Ok(writer) => writer,
@@ -636,9 +705,9 @@ fn run_command_with_timeout(
         }
     };
 
-    let wait_result = wait_spawned_child_with_timeout(child, timeout_ms);
+    let wait_result = wait_spawned_child_with_timeout(child, timeout_ms, cancel);
     match wait_result {
-        Ok(timed) if timed.timed_out => {
+        Ok(timed) if timed.timed_out || timed.cancelled => {
             let _ = join_stdin_writer(stdin_writer);
             Ok(timed)
         }
@@ -698,6 +767,7 @@ fn join_stdin_writer(stdin_writer: Option<JoinHandle<io::Result<()>>>) -> io::Re
 fn wait_spawned_child_with_timeout(
     mut child: Child,
     timeout_ms: u64,
+    cancel: &TurnCancellation,
 ) -> Result<TimedOutput, io::Error> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     loop {
@@ -706,6 +776,15 @@ fn wait_spawned_child_with_timeout(
                 return child.wait_with_output().map(|output| TimedOutput {
                     output,
                     timed_out: false,
+                    cancelled: false,
+                });
+            }
+            Ok(None) if cancel.is_cancelled() => {
+                kill_helper_process_tree(&mut child);
+                return child.wait_with_output().map(|output| TimedOutput {
+                    output,
+                    timed_out: false,
+                    cancelled: true,
                 });
             }
             Ok(None) if Instant::now() >= deadline => {
@@ -713,6 +792,7 @@ fn wait_spawned_child_with_timeout(
                 return child.wait_with_output().map(|output| TimedOutput {
                     output,
                     timed_out: true,
+                    cancelled: false,
                 });
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
@@ -784,6 +864,7 @@ fn candidates(dir: &Path, program: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     const PIPE_OVERFLOW_STDIN_LEN: usize = 256 * 1024;
 
@@ -1533,5 +1614,71 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&path, permissions).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_ends_a_running_helper_and_its_descendants() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("descendant.pid");
+        let deno = temp.path().join("pedelec-deno");
+        std::fs::write(
+            &deno,
+            format!(
+                "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > '{}'\nwait\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&deno, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = Sandbox::new(temp.path(), 1024, 20 * 1024 * 1024, 200).unwrap();
+        let mut cfg = config();
+        cfg.pedelec_deno_path = Some(deno);
+        cfg.pedelec_deno_timeout_ms = 30_000;
+
+        let cancel = Arc::new(TurnCancellation::default());
+        let canceller = {
+            let cancel = Arc::clone(&cancel);
+            let marker = marker.clone();
+            thread::spawn(move || {
+                while !marker.exists() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                thread::sleep(Duration::from_millis(20));
+                cancel.cancel();
+            })
+        };
+        let started = Instant::now();
+        let error = execute_tool_cancellable(
+            "bash",
+            &serde_json::json!({ "command": "pedelec-deno --thread-id thread_explicit run job.ts" }),
+            "session_inner",
+            &sandbox,
+            &cfg,
+            None,
+            &cancel,
+        )
+        .err()
+        .unwrap();
+        canceller.join().unwrap();
+        assert_eq!(error.code, "TURN_INTERRUPTED");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let pid = std::fs::read_to_string(&marker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || state.trim().is_empty() || state.trim().starts_with('Z')
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "descendant survived the cancel");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

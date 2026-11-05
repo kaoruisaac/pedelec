@@ -48,6 +48,28 @@ while IFS= read -r line; do
       exit 91
       ;;
   esac
+  case "$line" in
+    *STOP_*)
+      printf '{"event":"step_update","step_type":"agent_response","text_delta":"partial"}\n'
+      # A background job in a non-interactive shell ignores SIGINT, so this
+      # "tool" survives unless the whole process tree is killed.
+      sleep 30 &
+      if [ -n "${FAKE_AGY_TOOL_PID_FILE:-}" ]; then
+        printf '%s\n' "$!" > "$FAKE_AGY_TOOL_PID_FILE"
+      fi
+      natural=0
+      case "$line" in
+        *STOP_RESULT*) trap 'printf "{\"event\":\"result\",\"result\":{\"status\":\"INTERRUPTED\",\"conversation_id\":\"%s\",\"response\":\"partial\"}}\n" "$conversation_id"' INT ;;
+        *STOP_EXIT*) trap 'exit 130' INT ;;
+        *STOP_IGNORE*) trap '' INT ;;
+        *STOP_NATURAL*) trap 'natural=1' INT ;;
+      esac
+      while [ "$natural" -eq 0 ]; do sleep 0.05; done
+      trap - INT
+      printf '{"event":"result","result":{"status":"SUCCESS","conversation_id":"%s","response":"done","error":null}}\n' "$conversation_id"
+      continue
+      ;;
+  esac
   printf '{"event":"step_update","step_type":"agent_response","text_delta":"哈囉-%s","usage":{"input_tokens":%s,"output_tokens":%s}}\n' "$turn" "$((10 + turn))" "$turn"
   if [ "${FAKE_AGY_STDERR:-}" = "1" ]; then
     printf '%s\n' 'fake Antigravity diagnostic' >&2
