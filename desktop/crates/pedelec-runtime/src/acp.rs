@@ -239,30 +239,41 @@ where
 /// sandbox policy, but cannot accidentally fall back to allow-all.
 #[derive(Debug, Clone)]
 pub struct AcpWorkspacePermissionPolicy {
-    workspace: PathBuf,
+    workspace: Option<PathBuf>,
 }
 
 impl AcpWorkspacePermissionPolicy {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         let workspace = workspace.into();
         Self {
-            workspace: canonicalize_for_policy(&workspace),
+            workspace: workspace
+                .is_absolute()
+                .then(|| std::fs::canonicalize(&workspace).ok())
+                .flatten()
+                .filter(|root| root.is_dir()),
         }
     }
 }
 
 impl AcpPermissionResolver for AcpWorkspacePermissionPolicy {
     fn resolve(&self, request: &AcpPermissionRequest) -> AcpPermissionDecision {
+        let Some(workspace) = &self.workspace else {
+            return AcpPermissionDecision::RejectOnce;
+        };
         let mut paths = Vec::new();
         collect_tool_paths(&request.tool_call, &mut paths);
         if !paths.is_empty()
             && paths.iter().all(|path| {
-                let path = if path.is_absolute() {
-                    normalize_path(path)
+                if !unambiguous_policy_path(path) {
+                    return false;
+                }
+                let absolute = if path.is_absolute() {
+                    path.clone()
                 } else {
-                    normalize_path(&self.workspace.join(path))
+                    workspace.join(path)
                 };
-                path_is_within(&canonicalize_for_policy(&path), &self.workspace)
+                canonicalize_for_policy(&absolute)
+                    .is_some_and(|resolved| resolved.starts_with(workspace))
             })
         {
             AcpPermissionDecision::AllowOnce
@@ -2650,64 +2661,56 @@ fn collect_tool_paths(value: &Value, paths: &mut Vec<PathBuf>) {
     }
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
-/// Resolves existing symlinks and, for a not-yet-created target, resolves the
-/// nearest existing ancestor before restoring the missing suffix.
-fn canonicalize_for_policy(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return normalize_path(&canonical);
-    }
-    let mut ancestor = path;
-    let mut suffix = Vec::new();
-    while let Some(name) = ancestor.file_name() {
-        suffix.push(name.to_os_string());
-        let Some(parent) = ancestor.parent() else {
-            break;
-        };
-        ancestor = parent;
-        if let Ok(mut canonical) = std::fs::canonicalize(ancestor) {
-            for component in suffix.iter().rev() {
-                canonical.push(component);
-            }
-            return normalize_path(&canonical);
-        }
-    }
-    normalize_path(path)
-}
-
-fn path_is_within(path: &Path, workspace: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let path = path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let workspace = workspace
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        path == workspace
-            || path
-                .strip_prefix(&workspace)
-                .is_some_and(|tail| tail.starts_with('\\'))
+/// Reject ambiguous host path syntax and parent traversal before joining.
+/// In particular, collapsing `link/..` lexically can hide a symlink escape.
+fn unambiguous_policy_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
     }
     #[cfg(not(windows))]
     {
-        path.starts_with(workspace)
+        let text = path.to_string_lossy();
+        let bytes = text.as_bytes();
+        if text.starts_with('\\')
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if !path.is_absolute()
+            && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolve the existing target or nearest existing directory. Only a genuinely
+/// missing suffix may be appended; dangling links and other I/O errors fail closed.
+fn canonicalize_for_policy(path: &Path) -> Option<PathBuf> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let mut canonical = std::fs::canonicalize(ancestor).ok()?;
+                if !suffix.is_empty() && !canonical.is_dir() {
+                    return None;
+                }
+                for component in suffix.iter().rev() {
+                    canonical.push(component);
+                }
+                return Some(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                suffix.push(ancestor.file_name()?.to_os_string());
+                ancestor = ancestor.parent()?;
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -2773,37 +2776,101 @@ mod tests {
         assert_eq!(find_option(&options, "reject_once"), None);
     }
 
-    #[test]
-    fn workspace_policy_rejects_unknown_or_outside_operations() {
-        let policy = AcpWorkspacePermissionPolicy::new(PathBuf::from("C:/workspace/project"));
-        let request = |tool_call| AcpPermissionRequest {
+    fn workspace_permission_request(tool_call: Value) -> AcpPermissionRequest {
+        AcpPermissionRequest {
             pedelec_thread_id: "thread".into(),
             provider_session_id: "session".into(),
             tool_call,
             options: json!([]),
-        };
+        }
+    }
+
+    #[test]
+    fn workspace_policy_rejects_unknown_or_outside_operations() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let policy = AcpWorkspacePermissionPolicy::new(&workspace);
+        let resolve = |value| policy.resolve(&workspace_permission_request(value));
+        for path in [workspace.join("src/lib.rs"), PathBuf::from("src/lib.rs")] {
+            assert_eq!(
+                resolve(json!({ "path": path })),
+                AcpPermissionDecision::AllowOnce
+            );
+        }
+        for path in [
+            PathBuf::from("../../outside.rs"),
+            temp.path().join("outside/file.rs"),
+            temp.path().join("project-other/file.rs"),
+        ] {
+            assert_eq!(
+                resolve(json!({ "path": path })),
+                AcpPermissionDecision::RejectOnce,
+                "{path:?}"
+            );
+        }
         assert_eq!(
-            policy.resolve(&request(
-                json!({ "path": "C:/workspace/project/src/lib.rs" })
-            )),
-            AcpPermissionDecision::AllowOnce
-        );
-        assert_eq!(
-            policy.resolve(&request(json!({ "path": "src/lib.rs" }))),
-            AcpPermissionDecision::AllowOnce
-        );
-        assert_eq!(
-            policy.resolve(&request(json!({ "path": "../../outside.rs" }))),
+            resolve(json!({ "command": "unknown" })),
             AcpPermissionDecision::RejectOnce
         );
         assert_eq!(
-            policy.resolve(&request(json!({ "path": "C:/outside/file.rs" }))),
+            resolve(
+                json!({ "locations": [{"path":"src/lib.rs"}, {"path":temp.path().join("outside.rs")}] })
+            ),
+            AcpPermissionDecision::RejectOnce
+        );
+    }
+
+    #[test]
+    fn workspace_policy_rejects_ambiguous_paths_and_invalid_root() {
+        let temp = tempdir().unwrap();
+        let policy = AcpWorkspacePermissionPolicy::new(temp.path());
+        let resolve = |path| policy.resolve(&workspace_permission_request(json!({"path":path})));
+        assert_eq!(resolve(""), AcpPermissionDecision::RejectOnce);
+        #[cfg(not(windows))]
+        for path in [
+            "C:/outside/file.rs",
+            r"C:\outside\file.rs",
+            r"\\server\share\file.rs",
+        ] {
+            assert_eq!(resolve(path), AcpPermissionDecision::RejectOnce, "{path}");
+        }
+        #[cfg(windows)]
+        for path in ["C:relative.rs", r"\outside\file.rs"] {
+            assert_eq!(resolve(path), AcpPermissionDecision::RejectOnce, "{path}");
+        }
+        let invalid = AcpWorkspacePermissionPolicy::new(temp.path().join("missing-root"));
+        assert_eq!(
+            invalid.resolve(&workspace_permission_request(json!({"path":"src/lib.rs"}))),
+            AcpPermissionDecision::RejectOnce
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_policy_rejects_symlink_escapes_and_dangling_targets() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        std::fs::create_dir_all(workspace.join("inside")).unwrap();
+        std::fs::write(outside.join("file.rs"), "outside").unwrap();
+        symlink(outside.join("nested"), workspace.join("escape")).unwrap();
+        symlink(outside.join("missing"), workspace.join("dangling")).unwrap();
+        symlink(workspace.join("inside"), workspace.join("safe")).unwrap();
+        let policy = AcpWorkspacePermissionPolicy::new(&workspace);
+        let resolve = |path| policy.resolve(&workspace_permission_request(json!({"path":path})));
+        assert_eq!(resolve("escape/new.rs"), AcpPermissionDecision::RejectOnce);
+        assert_eq!(
+            resolve("escape/../file.rs"),
             AcpPermissionDecision::RejectOnce
         );
         assert_eq!(
-            policy.resolve(&request(json!({ "command": "unknown" }))),
+            resolve("dangling/new.rs"),
             AcpPermissionDecision::RejectOnce
         );
+        assert_eq!(resolve("safe/new.rs"), AcpPermissionDecision::AllowOnce);
     }
 
     struct FakeAcpAgent {

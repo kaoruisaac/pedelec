@@ -3289,8 +3289,10 @@ done
     #[test]
     fn interrupt_waits_for_the_interrupted_terminal_event() {
         let fixture = FakeAppServer::new();
-        let mut launch = fixture.launch_config();
-        launch.control_timeout = Duration::from_secs(1);
+        let mut launch = fixture
+            .launch_config()
+            .with_env("FAKE_CODEX_INTERRUPT_MODE", "ack-only");
+        launch.control_timeout = Duration::from_secs(5);
         let controller = CodexAppServerController::spawn(launch).unwrap();
         let config = CodexSessionConfig {
             model: None,
@@ -3320,7 +3322,22 @@ done
         let interrupt = thread::spawn(move || {
             interrupt_controller.interrupt_turn("pedelec-a", Some("local-a"))
         });
-        thread::sleep(Duration::from_millis(50));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !fixture
+            .methods()
+            .iter()
+            .any(|method| method == "turn/interrupt")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "interrupt request never arrived"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !interrupt.is_finished(),
+            "ACK alone must not finish the interrupt"
+        );
         {
             let mut mappings = controller.mappings.lock().unwrap();
             let pending = mappings.pending_turns.get("pedelec-a").unwrap().clone();
@@ -3343,7 +3360,9 @@ done
     #[test]
     fn interrupt_response_without_terminal_event_is_not_confirmation() {
         let fixture = FakeAppServer::new();
-        let mut launch = fixture.launch_config();
+        let mut launch = fixture
+            .launch_config()
+            .with_env("FAKE_CODEX_INTERRUPT_MODE", "ack-only");
         launch.control_timeout = Duration::from_secs(1);
         let controller = CodexAppServerController::spawn(launch).unwrap();
         let config = CodexSessionConfig {
