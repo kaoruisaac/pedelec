@@ -303,7 +303,7 @@ pub struct ClaudeStreamController {
     events: Arc<Mutex<mpsc::Receiver<ClaudeRuntimeEvent>>>,
     traffic: Arc<Mutex<mpsc::Receiver<ProtocolTrafficRecord>>>,
     event_tx: mpsc::Sender<ClaudeRuntimeEvent>,
-    traffic_tx: mpsc::Sender<ProtocolTrafficRecord>,
+    traffic_tx: mpsc::SyncSender<ProtocolTrafficRecord>,
     protocol_logger: ProtocolTrafficLogger,
     operation_gate: Arc<Mutex<()>>,
     shutdown: Arc<AtomicBool>,
@@ -321,7 +321,7 @@ impl ClaudeStreamController {
         let channel = JsonLineChannel::spawn(stdout, stderr, config.max_frame_bytes)?;
         let writer = process.writer();
         let (event_tx, events) = mpsc::channel();
-        let (traffic_tx, traffic) = mpsc::channel();
+        let (traffic_tx, traffic) = mpsc::sync_channel(512);
         let protocol_logger = ProtocolTrafficLogger::default();
         protocol_logger.register_protocol_log(&thread_id, "claude", &config.cwd);
         let session_id = config
@@ -361,6 +361,10 @@ impl ClaudeStreamController {
             channel,
         });
         Ok(controller)
+    }
+
+    pub fn claim_stopped_diagnostic(&self) -> bool {
+        self.process.claim_stopped_diagnostic()
     }
 
     pub fn generation(&self) -> ProcessGeneration {
@@ -442,7 +446,7 @@ impl ClaudeStreamController {
             Some(&self.thread_id),
             false,
         );
-        let _ = self.traffic_tx.send(traffic);
+        let _ = self.traffic_tx.try_send(traffic);
         if kind == ActiveOperationKind::UserTurn {
             if let Some(local_turn_id) = local_turn_id {
                 let _ = self
@@ -506,7 +510,7 @@ impl ClaudeStreamController {
             Some(&self.thread_id),
             false,
         );
-        let _ = self.traffic_tx.send(traffic);
+        let _ = self.traffic_tx.try_send(traffic);
         Ok(ClaudeInterruptRequest::Requested)
     }
 
@@ -551,10 +555,16 @@ impl ClaudeStreamController {
             state.shutdown = true;
             state.active = None;
         }
-        self.process
+        let result = self
+            .process
             .shutdown(DEFAULT_SHUTDOWN_GRACE)
             .map(|_| ())
-            .map_err(|error| ClaudeRuntimeError::RuntimeStart(error.to_string()))
+            .map_err(|error| ClaudeRuntimeError::RuntimeStart(error.to_string()));
+        self.protocol_logger.release_owner(&self.thread_id);
+        if result.is_err() {
+            let _ = self.process.retire();
+        }
+        result
     }
 }
 
@@ -972,7 +982,7 @@ struct StreamLoopContext {
     process: Arc<PersistentProcess>,
     state: Arc<Mutex<ControllerState>>,
     event_tx: mpsc::Sender<ClaudeRuntimeEvent>,
-    traffic_tx: mpsc::Sender<ProtocolTrafficRecord>,
+    traffic_tx: mpsc::SyncSender<ProtocolTrafficRecord>,
     protocol_logger: ProtocolTrafficLogger,
     operation_gate: Arc<Mutex<()>>,
     shutdown: Arc<AtomicBool>,
@@ -1002,7 +1012,7 @@ fn stream_event_loop(context: StreamLoopContext) {
                     Some(&context.thread_id),
                     false,
                 );
-                let _ = context.traffic_tx.send(traffic);
+                let _ = context.traffic_tx.try_send(traffic);
                 if let Ok(mut state) = context.state.lock() {
                     if let Some(active) = state.active.as_mut() {
                         active.saw_frame = true;
@@ -1063,6 +1073,7 @@ fn stream_event_loop(context: StreamLoopContext) {
             }
         }
     }
+    context.protocol_logger.release_owner(&context.thread_id);
 }
 
 fn handle_stdout_frame(context: &StreamLoopContext, frame: Value) -> Result<(), String> {

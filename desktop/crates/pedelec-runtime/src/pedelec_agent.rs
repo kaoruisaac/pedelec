@@ -601,9 +601,27 @@ impl PedelecAgentServerController {
 
         let (events_tx, events_rx) = mpsc::channel();
         let mappings = Arc::new(Mutex::new(SessionMappings::default()));
-        transport.set_protocol_owner_resolver({
+        transport.set_scoped_protocol_owner_resolver({
             let mappings = Arc::clone(&mappings);
-            Arc::new(move |frame: &Value| resolve_protocol_owner(&mappings, frame))
+            Arc::new(move |frame, logger| {
+                let params = frame.get("params")?;
+                let session_id = non_empty_string(params.get("sessionId"))?;
+                let mappings = mappings.lock().ok()?;
+                let thread_id = mappings.session_to_thread.get(&session_id)?;
+                let owner = logger.owner(thread_id.clone());
+                if frame.get("id").is_none() {
+                    if let Some(turn_id) = non_empty_string(params.get("turnId")) {
+                        if !mappings
+                            .pending_turns
+                            .get(thread_id)
+                            .is_some_and(|pending| pending.local_turn_id == turn_id)
+                        {
+                            return Some(owner.without_writer());
+                        }
+                    }
+                }
+                Some(owner)
+            })
         });
         let healthy = Arc::new(AtomicBool::new(true));
         let event_worker = thread::Builder::new()
@@ -633,6 +651,10 @@ impl PedelecAgentServerController {
 
     pub fn process_id(&self) -> u32 {
         self.transport.process_id()
+    }
+
+    pub fn claim_stopped_diagnostic(&self) -> bool {
+        self.transport.claim_stopped_diagnostic()
     }
 
     pub fn generation(&self) -> u64 {
@@ -706,8 +728,11 @@ impl PedelecAgentServerController {
             }
         }
 
-        self.transport
-            .register_protocol_log(pedelec_thread_id, &self.provider, &config.workspace);
+        let log = self.transport.register_session_protocol_log(
+            pedelec_thread_id,
+            &self.provider,
+            &config.workspace,
+        );
         let params = session_open_params(pedelec_thread_id, persisted_session_id, config);
         let result = self
             .transport
@@ -725,11 +750,13 @@ impl PedelecAgentServerController {
                 return Err(error);
             }
         };
-        if let Err(error) = self
-            .mappings
-            .lock()
-            .expect("Pedelec Agent mappings mutex poisoned")
-            .register(
+        let registered = {
+            let mut mappings = self
+                .mappings
+                .lock()
+                .expect("Pedelec Agent mappings mutex poisoned");
+            self.require_healthy("session/open")?;
+            mappings.register(
                 pedelec_thread_id,
                 &parsed.agent_session_id,
                 SessionMeta {
@@ -740,10 +767,12 @@ impl PedelecAgentServerController {
                     host_instructions: config.host_instructions.clone(),
                 },
             )
-        {
+        };
+        if let Err(error) = registered {
             self.retire();
             return Err(error);
         }
+        log.attached();
         Ok(parsed)
     }
 
@@ -903,6 +932,7 @@ impl PedelecAgentServerController {
             .get(pedelec_thread_id)
             .cloned();
         let Some(agent_session_id) = mapped_session_id else {
+            self.transport.release_protocol_log(pedelec_thread_id);
             return Ok(PedelecAgentCloseOutcome::AlreadyDetached);
         };
         self.mappings
@@ -977,6 +1007,7 @@ impl PedelecAgentServerController {
             .lock()
             .expect("Pedelec Agent mappings mutex poisoned")
             .remove_thread(pedelec_thread_id);
+        self.transport.release_protocol_log(pedelec_thread_id);
         Ok(PedelecAgentCloseOutcome::Closed)
     }
 
@@ -1178,17 +1209,6 @@ impl Drop for PedelecAgentServerController {
             let _ = worker.join();
         }
     }
-}
-
-fn resolve_protocol_owner(mappings: &Mutex<SessionMappings>, frame: &Value) -> Option<String> {
-    let params = frame.get("params")?;
-    let session_id = non_empty_string(params.get("sessionId"))?;
-    mappings
-        .lock()
-        .ok()?
-        .session_to_thread
-        .get(&session_id)
-        .cloned()
 }
 
 fn session_open_params(
@@ -2613,12 +2633,15 @@ mod tests {
         let opened = controller
             .ensure_session("thread-a", None, &session_config(fake.directory.path()))
             .unwrap();
+        assert_eq!(controller.transport.protocol_writer_count(), 1);
         assert_eq!(
             controller
                 .close_session("thread-a", Some(&opened.agent_session_id), None)
                 .unwrap(),
             PedelecAgentCloseOutcome::Closed
         );
+        assert_eq!(controller.transport.protocol_writer_count(), 0);
+        assert!(controller.loaded_sessions().is_empty());
         assert_eq!(controller.mappings.lock().unwrap().lock_counts(), (0, 0));
         ProviderRuntimeController::shutdown(controller.as_ref()).unwrap();
     }

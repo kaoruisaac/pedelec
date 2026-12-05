@@ -87,7 +87,6 @@ pub struct AntigravityRuntimeDispatcher {
     artifact_snapshots: Arc<Mutex<HashMap<ArtifactSnapshotKey, PendingArtifactSnapshot>>>,
     event_pumps: Arc<Mutex<HashSet<PumpKey>>>,
     traffic_pumps: Arc<Mutex<HashSet<PumpKey>>>,
-    stopped_generations: Arc<Mutex<HashSet<PumpKey>>>,
 }
 
 impl AntigravityRuntimeDispatcher {
@@ -101,7 +100,6 @@ impl AntigravityRuntimeDispatcher {
             artifact_snapshots: Arc::new(Mutex::new(HashMap::new())),
             event_pumps: Arc::new(Mutex::new(HashSet::new())),
             traffic_pumps: Arc::new(Mutex::new(HashSet::new())),
-            stopped_generations: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -496,11 +494,16 @@ impl AntigravityRuntimeDispatcher {
         let runtime = Arc::clone(&self.core_runtime);
         let controllers = Arc::clone(&self.controllers);
         let pumps = Arc::clone(&self.event_pumps);
-        let stopped = Arc::clone(&self.stopped_generations);
         let generation = controller.generation();
         thread::spawn(move || {
             while let Ok(event) = controller.recv_event() {
-                if !is_current_generation(&controllers, &thread_id, generation) {
+                let Ok(current) = controllers.lock() else {
+                    break;
+                };
+                if !current
+                    .get(&thread_id)
+                    .is_some_and(|active| active.generation() == generation)
+                {
                     break;
                 }
                 let terminal = matches!(
@@ -518,13 +521,7 @@ impl AntigravityRuntimeDispatcher {
                 pumps.remove(&(thread_id.clone(), generation));
             }
             if !controller.is_healthy() {
-                mark_stopped(
-                    &runtime,
-                    &stopped,
-                    &thread_id,
-                    &controller,
-                    "runtime event pump ended",
-                );
+                mark_stopped(&runtime, &controller, "runtime event pump ended");
             }
         });
     }
@@ -533,7 +530,15 @@ impl AntigravityRuntimeDispatcher {
         &self,
         session: &PersistentProviderEndIntent,
     ) -> Result<(), PedelecError> {
-        let controller = self.current_controller(&session.thread_id);
+        let controller = self
+            .controllers
+            .lock()
+            .map_err(|_| mutex_error("controller map"))?
+            .remove(&session.thread_id);
+        let result = self
+            .owner
+            .registry()
+            .retire(Self::runtime_key(&session.thread_id));
         let Some(controller) = controller else {
             return if session.active_provider_turn_id.is_some() {
                 Err(PedelecError::with_details(
@@ -551,34 +556,16 @@ impl AntigravityRuntimeDispatcher {
                 Ok(())
             };
         };
-        let generation = controller.generation();
-        let process_id = controller.process_id();
-        let result = controller.shutdown_runtime().map_err(|error| {
+        mark_stopped(&self.core_runtime, &controller, "session ended");
+        result.map_err(|message| {
             controller_error(
-                error,
+                AntigravityRuntimeError::RuntimeStart(message),
                 Some(&controller),
                 &session.thread_id,
                 session.active_provider_turn_id.as_deref(),
                 "end",
             )
-        });
-        if let Ok(mut controllers) = self.controllers.lock() {
-            if controllers
-                .get(&session.thread_id)
-                .is_some_and(|current| current.generation() == generation)
-            {
-                controllers.remove(&session.thread_id);
-            }
-        }
-        mark_stopped_raw(
-            &self.core_runtime,
-            &self.stopped_generations,
-            &session.thread_id,
-            generation,
-            process_id,
-            "session ended",
-        );
-        result
+        })
     }
 
     pub fn record_shutdown_diagnostics(&self) {
@@ -587,14 +574,8 @@ impl AntigravityRuntimeDispatcher {
             .lock()
             .map(|controllers| controllers.clone())
             .unwrap_or_default();
-        for (thread_id, controller) in controllers {
-            mark_stopped(
-                &self.core_runtime,
-                &self.stopped_generations,
-                &thread_id,
-                &controller,
-                "desktop shutdown",
-            );
+        for controller in controllers.into_values() {
+            mark_stopped(&self.core_runtime, &controller, "desktop shutdown");
         }
     }
 }
@@ -1322,41 +1303,16 @@ fn record_diagnostic(runtime: &SharedCoreRuntime, diagnostic: ProviderRuntimeDia
 
 fn mark_stopped(
     runtime: &SharedCoreRuntime,
-    stopped: &Mutex<HashSet<PumpKey>>,
-    thread_id: &str,
     controller: &AntigravityStreamController,
     reason: &str,
 ) {
-    mark_stopped_raw(
-        runtime,
-        stopped,
-        thread_id,
-        controller.generation(),
-        controller.process_id(),
-        reason,
-    );
-}
-
-fn mark_stopped_raw(
-    runtime: &SharedCoreRuntime,
-    stopped: &Mutex<HashSet<PumpKey>>,
-    thread_id: &str,
-    generation: u64,
-    process_id: u32,
-    reason: &str,
-) {
-    let key = (thread_id.to_string(), generation);
-    let should_emit = stopped
-        .lock()
-        .map(|mut stopped| stopped.insert(key))
-        .unwrap_or(true);
-    if should_emit {
+    if controller.claim_stopped_diagnostic() {
         record_diagnostic(
             runtime,
             ProviderRuntimeDiagnostic::ProviderRuntimeStopped {
                 provider: ProviderCode::Antigravity,
-                runtime_generation: generation,
-                process_id,
+                runtime_generation: controller.generation(),
+                process_id: controller.process_id(),
                 reason: reason.to_string(),
             },
         );
@@ -2144,7 +2100,12 @@ mod tests {
             runtime.lock().unwrap().thread_status(&first),
             Some(ThreadStatus::Ended)
         );
-        assert!(dispatcher.current_controller(&first).is_none());
+        assert!(!dispatcher.controllers.lock().unwrap().contains_key(&first));
+        assert!(dispatcher
+            .owner
+            .registry()
+            .lifecycle(AntigravityRuntimeDispatcher::runtime_key(&first))
+            .is_none());
         assert_eq!(
             dispatcher.current_controller(&second).unwrap().process_id(),
             second_pid

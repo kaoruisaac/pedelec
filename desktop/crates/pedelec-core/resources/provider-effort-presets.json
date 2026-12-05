@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "providers": {
     "codex": {
-      "revision": 4,
+      "revision": 5,
       "profiles": {
         "low": [
           "-m",
@@ -12,13 +12,13 @@
         ],
         "default": [
           "-m",
-          "gpt-6.1-sol",
+          "gpt-6.2-sol",
           "-c",
           "model_reasoning_effort=\"high\""
         ],
         "high": [
           "-m",
-          "gpt-6-astra",
+          "gpt-6.2-astra",
           "-c",
           "model_reasoning_effort=\"medium\""
         ]
@@ -29,7 +29,7 @@
           "id": "premium",
           "args": [
             "-m",
-            "gpt-6-astra",
+            "gpt-6.2-astra",
             "-c",
             "model_reasoning_effort=\"medium\""
           ],
@@ -46,7 +46,7 @@
           "id": "baseline",
           "args": [
             "-m",
-            "gpt-6.1-sol",
+            "gpt-6.2-sol",
             "-c",
             "model_reasoning_effort=\"high\""
           ],
@@ -176,23 +176,23 @@
       ]
     },
     "antigravity": {
-      "revision": 3,
+      "revision": 4,
       "profiles": {
         "low": [
           "--model",
-          "gemini-3.5-flash-lite",
+          "gemini-4-hydrogen",
           "--effort",
           "low"
         ],
         "default": [
           "--model",
-          "gemini-3.8-flash",
+          "gemini-4-hydrogen",
           "--effort",
           "high"
         ],
         "high": [
           "--model",
-          "gemini-4-argon",
+          "gemini-4-neon",
           "--effort",
           "high"
         ]
@@ -203,7 +203,7 @@
           "id": "premium",
           "args": [
             "--model",
-            "gemini-4-argon",
+            "gemini-4-neon",
             "--effort",
             "high"
           ],
@@ -220,7 +220,7 @@
           "id": "baseline",
           "args": [
             "--model",
-            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
             "--effort",
             "high"
           ],

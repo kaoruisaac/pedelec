@@ -9,6 +9,24 @@ const ORIGIN: &str = "https://runtime.example.test";
 mod tree_fixture;
 
 #[test]
+fn deno_admission_delayed_until_after_session_end_never_starts_a_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut core, intent) = full_intent(&temp, "console.log('stale')");
+    assert!(!intent.session_ended());
+    core.end_thread(pedelec_core::EndThreadInput {
+        thread_id: intent.thread_id.clone(),
+    })
+    .unwrap();
+    assert!(intent.session_ended());
+    let owner = DenoRuntimeOwner::new();
+    // Even without a configured executable, the expired session is rejected
+    // before trying to resolve or spawn any Deno process.
+    let error = owner.dispatch_intent(intent).unwrap_err();
+    assert_eq!(error.code, error_codes::DENO_EXECUTION_CANCELLED);
+    assert!(owner.inner.active_runs.lock().unwrap().is_empty());
+}
+
+#[test]
 fn tree_cleanup_failures_and_capture_failures_preserve_terminal_codes_and_diagnostics() {
     let run = ActiveDenoRun {
         child: Mutex::new(None),
@@ -161,6 +179,7 @@ fn real_process_tree_cancel_does_not_affect_another_thread_or_workspace() {
     let workspace = DenoExecutionIntent {
         runtime_full_access: false,
         runtime_authorization: None,
+        session_lifetime: None,
         thread_id: String::new(),
         owner: DenoExecutionOwner::Workspace {
             workspace_id: "unrelated".into(),

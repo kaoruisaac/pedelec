@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -211,6 +211,7 @@ struct PersistentProcessInner {
     tree: Option<ProcessTree>,
     lifecycle: (Mutex<ProcessLifecycle>, Condvar),
     exit_subscribers: Mutex<Vec<mpsc::Sender<ProcessExit>>>,
+    stopped_reported: AtomicBool,
 }
 
 /// A persistent child process with independently owned protocol and
@@ -300,6 +301,7 @@ impl PersistentProcess {
                 Condvar::new(),
             ),
             exit_subscribers: Mutex::new(Vec::new()),
+            stopped_reported: AtomicBool::new(false),
         });
 
         spawn_exit_watcher(Arc::clone(&inner));
@@ -313,6 +315,10 @@ impl PersistentProcess {
 
     pub fn generation(&self) -> ProcessGeneration {
         self.inner.generation
+    }
+
+    pub(crate) fn claim_stopped_diagnostic(&self) -> bool {
+        !self.inner.stopped_reported.swap(true, Ordering::Relaxed)
     }
 
     pub fn pid(&self) -> u32 {

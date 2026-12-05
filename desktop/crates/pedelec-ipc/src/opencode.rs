@@ -82,7 +82,6 @@ pub struct AcpRuntimeDispatcher {
     workspaces: Arc<Mutex<HashMap<String, PathBuf>>>,
     event_pumps: Arc<Mutex<HashSet<u64>>>,
     traffic_pumps: Arc<Mutex<HashSet<u64>>>,
-    stopped_generations: Arc<Mutex<HashSet<u64>>>,
     launch_env: Vec<(String, String)>,
 }
 
@@ -110,7 +109,6 @@ impl AcpRuntimeDispatcher {
             workspaces: Arc::new(Mutex::new(HashMap::new())),
             event_pumps: Arc::new(Mutex::new(HashSet::new())),
             traffic_pumps: Arc::new(Mutex::new(HashSet::new())),
-            stopped_generations: Arc::new(Mutex::new(HashSet::new())),
             launch_env: Vec::new(),
         }
     }
@@ -461,7 +459,6 @@ impl AcpRuntimeDispatcher {
         let runtime = Arc::clone(&self.core_runtime);
         let typed = Arc::clone(&self.typed_controller);
         let event_pumps = Arc::clone(&self.event_pumps);
-        let stopped = Arc::clone(&self.stopped_generations);
         let members = Arc::clone(&self.members);
         let provider = self.provider;
         thread::spawn(move || {
@@ -485,13 +482,7 @@ impl AcpRuntimeDispatcher {
             if let Ok(mut pumps) = event_pumps.lock() {
                 pumps.remove(&generation);
             }
-            mark_stopped(
-                &runtime,
-                &stopped,
-                &controller,
-                provider,
-                "runtime event pump ended",
-            );
+            mark_stopped(&runtime, &controller, provider, "runtime event pump ended");
         });
     }
 
@@ -594,7 +585,6 @@ impl AcpRuntimeDispatcher {
         {
             mark_stopped(
                 &self.core_runtime,
-                &self.stopped_generations,
                 &controller,
                 self.provider,
                 "desktop shutdown",
@@ -789,6 +779,7 @@ impl AcpRuntimeDispatcher {
             }
             let result = if session.active_provider_turn_id.is_some() {
                 let Some(provider_id) = session.provider_session_id.as_deref() else {
+                    controller.forget_session(&session.thread_id);
                     self.remove_workspace(&session.thread_id);
                     return Err(runtime_end_error(
                         session,
@@ -825,6 +816,9 @@ impl AcpRuntimeDispatcher {
                         )
                     })
             };
+            if result.is_err() {
+                controller.forget_session(&session.thread_id);
+            }
             self.remove_workspace(&session.thread_id);
             result
         } else {
@@ -1921,11 +1915,12 @@ fn handle_event_scoped(
         ),
         AcpRuntimeEvent::PromptUsageUpdated {
             pedelec_thread_id,
+            local_turn_id,
             usage,
             ..
         } => {
             if provider == AcpProviderKind::OpenCode {
-                record_opencode_prompt_usage(runtime, &pedelec_thread_id, &usage);
+                record_opencode_prompt_usage(runtime, &pedelec_thread_id, &local_turn_id, &usage);
             }
         }
         AcpRuntimeEvent::TurnCompleted {
@@ -2129,17 +2124,17 @@ fn opencode_prompt_total_tokens(usage: &Value) -> Option<u64> {
     usage.get("totalTokens").and_then(Value::as_u64)
 }
 
-fn record_opencode_prompt_usage(runtime: &SharedCoreRuntime, thread_id: &str, usage: &Value) {
+fn record_opencode_prompt_usage(
+    runtime: &SharedCoreRuntime,
+    thread_id: &str,
+    turn_id: &str,
+    usage: &Value,
+) {
     let Some(total_tokens) = opencode_prompt_total_tokens(usage) else {
         return;
     };
     if let Ok(mut core) = runtime.lock() {
-        if let Some(operation_id) = core.current_operation_id(thread_id) {
-            // OpenCode's terminal prompt total is a per-prompt contribution.
-            // Core makes the operation update idempotent if a terminal frame
-            // is replayed, while ACP usage_update remains diagnostic-only.
-            let _ = core.add_session_token_delta_once(thread_id, &operation_id, total_tokens);
-        }
+        let _ = core.add_session_turn_token_delta(thread_id, turn_id, total_tokens);
     }
 }
 
@@ -2300,16 +2295,11 @@ fn runtime_end_error(
 }
 fn mark_stopped(
     runtime: &SharedCoreRuntime,
-    stopped: &Mutex<HashSet<u64>>,
     controller: &AcpController,
     provider: AcpProviderKind,
     reason: &str,
 ) {
-    if stopped
-        .lock()
-        .map(|mut values| values.insert(controller.generation()))
-        .unwrap_or(true)
-    {
+    if controller.claim_stopped_diagnostic() {
         record(
             runtime,
             ProviderRuntimeDiagnostic::ProviderRuntimeStopped {
@@ -2410,9 +2400,15 @@ mod tests {
             },
         );
 
+        record_opencode_prompt_usage(
+            &runtime,
+            thread_id,
+            "previous-turn",
+            &json!({"totalTokens": 200}),
+        );
         let usage = json!({ "totalTokens": 10 });
-        record_opencode_prompt_usage(&runtime, thread_id, &usage);
-        record_opencode_prompt_usage(&runtime, thread_id, &usage);
+        record_opencode_prompt_usage(&runtime, thread_id, "local-turn-1", &usage);
+        record_opencode_prompt_usage(&runtime, thread_id, "local-turn-1", &usage);
 
         assert_eq!(
             runtime.lock().unwrap().session_total_tokens(thread_id),
@@ -4352,7 +4348,9 @@ mod tests {
             let a = crate::selection::test_session(&runtime, temp.path(), code.clone(), &a_id);
             let b = crate::selection::test_session(&runtime, temp.path(), code.clone(), &b_id);
             let dispatcher =
-                AcpRuntimeDispatcher::new_for_provider(provider, owner.clone(), runtime.clone());
+                AcpRuntimeDispatcher::new_for_provider(provider, owner.clone(), runtime.clone())
+                    .with_env_for_test("FAKE_ACP_LOG", temp.path().join("acp.jsonl").to_string_lossy())
+                    .with_env_for_test("FAKE_ACP_LOAD", "true");
             dispatcher
                 .dispatch(PersistentRuntimeOperation::EnsureSession { session: a.clone() })
                 .unwrap();

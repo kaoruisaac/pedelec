@@ -1,6 +1,6 @@
 use crate::jsonl::{JsonLineChannel, JsonLineError, JsonLineEvent};
 use crate::persistent_process::PersistentWriter;
-use crate::protocol::{ProtocolTrafficLogger, ProtocolTrafficRecord};
+use crate::protocol::{ProtocolOwner, ProtocolTrafficLogger, ProtocolTrafficRecord};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -110,11 +110,12 @@ impl fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-type OwnerResolver = Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>;
+type OwnerResolver =
+    Arc<dyn Fn(&Value, &ProtocolTrafficLogger) -> Option<ProtocolOwner> + Send + Sync>;
 
 struct PendingRequest {
     reply: mpsc::SyncSender<Result<Value, RpcError>>,
-    owner: Option<String>,
+    owner: Option<ProtocolOwner>,
 }
 
 const MAX_LATE_RESPONSE_OWNERS: usize = 1024;
@@ -122,12 +123,12 @@ const MAX_LATE_RESPONSE_OWNERS: usize = 1024;
 #[derive(Default)]
 struct RpcCorrelationState {
     pending: HashMap<RpcId, PendingRequest>,
-    late_response_owners: HashMap<RpcId, String>,
+    late_response_owners: HashMap<RpcId, ProtocolOwner>,
     late_response_order: VecDeque<RpcId>,
 }
 
 impl RpcCorrelationState {
-    fn remember_late_response_owner(&mut self, id: RpcId, owner: Option<String>) {
+    fn remember_late_response_owner(&mut self, id: RpcId, owner: Option<ProtocolOwner>) {
         let Some(owner) = owner else {
             return;
         };
@@ -140,7 +141,7 @@ impl RpcCorrelationState {
         }
     }
 
-    fn take_late_response_owner(&mut self, id: &RpcId) -> Option<String> {
+    fn take_late_response_owner(&mut self, id: &RpcId) -> Option<ProtocolOwner> {
         self.late_response_owners.remove(id)
     }
 }
@@ -148,7 +149,35 @@ impl RpcCorrelationState {
 #[derive(Default)]
 struct RpcProtocolState {
     resolver: Option<OwnerResolver>,
-    server_request_owners: HashMap<RpcId, String>,
+    server_request_owners: HashMap<RpcId, ProtocolOwner>,
+    server_request_order: VecDeque<RpcId>,
+}
+
+// This cache is for protocol attribution only. Even if an entry ages out,
+// the provider still receives its response with the original RPC ID.
+const MAX_SERVER_REQUEST_OWNERS: usize = 1024;
+
+impl RpcProtocolState {
+    fn remember_server_request(&mut self, id: RpcId, owner: ProtocolOwner) {
+        if self
+            .server_request_owners
+            .insert(id.clone(), owner)
+            .is_some()
+        {
+            self.server_request_order.retain(|other| other != &id);
+        }
+        self.server_request_order.push_back(id);
+        if self.server_request_order.len() > MAX_SERVER_REQUEST_OWNERS {
+            let oldest = self.server_request_order.pop_front().unwrap();
+            self.server_request_owners.remove(&oldest);
+        }
+    }
+
+    fn take_server_request(&mut self, id: &RpcId) -> Option<ProtocolOwner> {
+        let owner = self.server_request_owners.remove(id)?;
+        self.server_request_order.retain(|other| other != id);
+        Some(owner)
+    }
 }
 
 struct RpcInner {
@@ -157,7 +186,7 @@ struct RpcInner {
     correlations: Mutex<RpcCorrelationState>,
     disconnected: Mutex<Option<RpcDisconnectReason>>,
     events: mpsc::Sender<RpcEvent>,
-    traffic: mpsc::Sender<ProtocolTrafficRecord>,
+    traffic: mpsc::SyncSender<ProtocolTrafficRecord>,
     envelope_mode: RpcEnvelopeMode,
     protocol_state: Mutex<RpcProtocolState>,
     protocol_logger: ProtocolTrafficLogger,
@@ -214,7 +243,7 @@ impl RpcPeer {
         envelope_mode: RpcEnvelopeMode,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
-        let (traffic_tx, traffic_rx) = mpsc::channel();
+        let (traffic_tx, traffic_rx) = mpsc::sync_channel(512);
         let inner = Arc::new(RpcInner {
             writer: Mutex::new(writer),
             next_id: AtomicU64::new(1),
@@ -268,7 +297,9 @@ impl RpcPeer {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let request =
             self.envelope(json!({ "id": id.as_value(), "method": method, "params": params }));
-        let effective_owner = owner.or_else(|| resolve_protocol_owner(&self.inner, &request));
+        let effective_owner = owner
+            .map(|owner| self.inner.protocol_logger.owner(owner))
+            .or_else(|| resolve_protocol_owner(&self.inner, &request));
         {
             let disconnected = self
                 .inner
@@ -307,7 +338,7 @@ impl RpcPeer {
             "client_to_provider",
             "request",
             &request,
-            effective_owner.as_deref(),
+            effective_owner.as_ref(),
             false,
         );
 
@@ -341,7 +372,7 @@ impl RpcPeer {
             "client_to_provider",
             "response",
             &response,
-            owner.as_deref(),
+            owner.as_ref(),
             false,
         );
         Ok(())
@@ -367,22 +398,44 @@ impl RpcPeer {
             "client_to_provider",
             "response",
             &response,
-            owner.as_deref(),
+            owner.as_ref(),
             false,
         );
         Ok(())
     }
 
     pub fn register_protocol_log(&self, owner: &str, provider: &str, workspace: &Path) {
-        self.inner
-            .protocol_logger
-            .register_protocol_log(owner, provider, workspace);
+        let disconnected = self
+            .inner
+            .disconnected
+            .lock()
+            .expect("RPC disconnect mutex poisoned");
+        if disconnected.is_none() {
+            self.inner
+                .protocol_logger
+                .register_protocol_log(owner, provider, workspace);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protocol_writer_count(&self) -> usize {
+        self.inner.protocol_logger.writer_count()
+    }
+
+    pub(crate) fn release_protocol_log(&self, owner: &str) {
+        self.inner.protocol_logger.release_owner(owner);
     }
 
     pub fn set_protocol_owner_resolver(
         &self,
         resolver: Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>,
     ) {
+        self.set_scoped_protocol_owner_resolver(Arc::new(move |frame, logger| {
+            resolver(frame).map(|owner| logger.owner(owner))
+        }));
+    }
+
+    pub(crate) fn set_scoped_protocol_owner_resolver(&self, resolver: OwnerResolver) {
         self.inner
             .protocol_state
             .lock()
@@ -473,7 +526,7 @@ impl RpcPeer {
         direction: &str,
         kind: &str,
         message: &Value,
-        explicit_owner: Option<&str>,
+        explicit_owner: Option<&ProtocolOwner>,
         unmatched: bool,
     ) {
         capture_protocol_frame(
@@ -486,13 +539,12 @@ impl RpcPeer {
         );
     }
 
-    fn take_server_request_owner(&self, id: &RpcId) -> Option<String> {
+    fn take_server_request_owner(&self, id: &RpcId) -> Option<ProtocolOwner> {
         self.inner
             .protocol_state
             .lock()
             .expect("RPC protocol state mutex poisoned")
-            .server_request_owners
-            .remove(id)
+            .take_server_request(id)
     }
 
     fn remove_pending(&self, id: &RpcId) -> Option<PendingRequest> {
@@ -620,16 +672,25 @@ fn dispatch_frame(inner: &Arc<RpcInner>, frame: Value) -> Result<(), RpcError> {
                     "provider_to_client",
                     "request",
                     &frame,
-                    owner.as_deref(),
+                    owner.as_ref(),
                     false,
                 );
-                if let Some(owner) = owner {
-                    inner
-                        .protocol_state
+                {
+                    let disconnected = inner
+                        .disconnected
                         .lock()
-                        .expect("RPC protocol state mutex poisoned")
-                        .server_request_owners
-                        .insert(id.clone(), owner);
+                        .expect("RPC disconnect mutex poisoned");
+                    if disconnected.is_none() {
+                        let mut state = inner
+                            .protocol_state
+                            .lock()
+                            .expect("RPC protocol state mutex poisoned");
+                        if let Some(owner) = owner {
+                            state.remember_server_request(id.clone(), owner);
+                        } else {
+                            state.take_server_request(&id);
+                        }
+                    }
                 }
                 let params = object.get("params").cloned().unwrap_or(Value::Null);
                 inner
@@ -706,7 +767,7 @@ fn dispatch_frame(inner: &Arc<RpcInner>, frame: Value) -> Result<(), RpcError> {
         "provider_to_client",
         "response",
         &frame,
-        owner.as_deref(),
+        owner.as_ref(),
         unmatched,
     );
     if let Some(pending) = pending {
@@ -716,14 +777,14 @@ fn dispatch_frame(inner: &Arc<RpcInner>, frame: Value) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn resolve_protocol_owner(inner: &Arc<RpcInner>, frame: &Value) -> Option<String> {
+fn resolve_protocol_owner(inner: &Arc<RpcInner>, frame: &Value) -> Option<ProtocolOwner> {
     let resolver = inner
         .protocol_state
         .lock()
         .expect("RPC protocol state mutex poisoned")
         .resolver
         .clone();
-    resolver.and_then(|resolver| resolver(frame))
+    resolver.and_then(|resolver| resolver(frame, &inner.protocol_logger))
 }
 
 fn capture_protocol_frame(
@@ -731,17 +792,18 @@ fn capture_protocol_frame(
     direction: &str,
     kind: &str,
     message: &Value,
-    explicit_owner: Option<&str>,
+    explicit_owner: Option<&ProtocolOwner>,
     unmatched: bool,
 ) {
-    let owner = explicit_owner
-        .map(str::to_string)
-        .or_else(|| resolve_protocol_owner(inner, message));
-    let traffic =
-        inner
-            .protocol_logger
-            .capture(direction, kind, message, owner.as_deref(), unmatched);
-    let _ = inner.traffic.send(traffic);
+    // Responses use the writer identity captured with the original request.
+    let resolved = (explicit_owner.is_none() && kind != "response")
+        .then(|| resolve_protocol_owner(inner, message))
+        .flatten();
+    let owner = explicit_owner.or(resolved.as_ref());
+    let traffic = inner
+        .protocol_logger
+        .capture_for_owner(direction, kind, message, owner, unmatched);
+    let _ = inner.traffic.try_send(traffic);
 }
 
 fn parse_remote_error(error: &Value) -> Result<RpcError, RpcError> {
@@ -772,6 +834,15 @@ fn mark_disconnected(inner: &Arc<RpcInner>, reason: RpcDisconnectReason) {
             return;
         }
         *disconnected = Some(reason.clone());
+        inner.protocol_logger.clear();
+        {
+            let mut state = inner
+                .protocol_state
+                .lock()
+                .expect("RPC protocol state mutex poisoned");
+            state.server_request_owners.clear();
+            state.server_request_order.clear();
+        }
         let mut correlations = inner
             .correlations
             .lock()
@@ -787,4 +858,154 @@ fn mark_disconnected(inner: &Arc<RpcInner>, reason: RpcDisconnectReason) {
         let _ = pending.reply.send(Err(error.clone()));
     }
     let _ = inner.events.send(RpcEvent::Disconnected { reason });
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[derive(Default)]
+    struct Writer(Mutex<Vec<Value>>);
+
+    impl JsonLineWriter for Writer {
+        fn write_json(&self, value: &Value) -> Result<(), String> {
+            self.0.lock().unwrap().push(value.clone());
+            Ok(())
+        }
+    }
+
+    fn peer() -> (RpcPeer, mpsc::Sender<()>, Arc<Writer>) {
+        // Keep the transport open while driving frames directly through its
+        // decoder so ordering does not depend on a worker or OS pipe.
+        struct OpenReader(mpsc::Receiver<()>);
+        impl std::io::Read for OpenReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(0)
+            }
+        }
+        let (keep_open, open) = mpsc::channel();
+        let channel =
+            JsonLineChannel::spawn(OpenReader(open), Cursor::new(Vec::<u8>::new()), 1024).unwrap();
+        let writer = Arc::new(Writer::default());
+        (
+            RpcPeer::new_with_writer(channel, writer.clone()),
+            keep_open,
+            writer,
+        )
+    }
+
+    #[test]
+    fn unanswered_server_requests_bound_attribution_without_losing_rpc_responses() {
+        let (peer, _keep_open, writer) = peer();
+        peer.set_protocol_owner_resolver(Arc::new(|_| Some("owner".into())));
+        for id in 0..2_000 {
+            dispatch_frame(&peer.inner, json!({"id": id, "method": "server/ask"})).unwrap();
+            assert!(
+                matches!(peer.recv_event().unwrap(), RpcEvent::ServerRequest(RpcServerRequest { id: RpcId::Number(received), .. }) if received == id)
+            );
+        }
+        assert_eq!(
+            peer.inner
+                .protocol_state
+                .lock()
+                .unwrap()
+                .server_request_owners
+                .len(),
+            MAX_SERVER_REQUEST_OWNERS
+        );
+        assert_eq!(
+            peer.inner
+                .protocol_state
+                .lock()
+                .unwrap()
+                .server_request_order
+                .len(),
+            MAX_SERVER_REQUEST_OWNERS
+        );
+        // The monitor can fall behind without blocking the semantic request.
+        for _ in 0..512 {
+            peer.recv_traffic_timeout(Duration::ZERO).unwrap();
+        }
+        assert!(peer.recv_traffic_timeout(Duration::ZERO).is_err());
+        peer.respond_success(RpcId::Number(0), json!({"late": true}))
+            .unwrap();
+        assert_eq!(
+            peer.recv_traffic_timeout(Duration::ZERO).unwrap().thread_id,
+            None
+        );
+        peer.respond_success(RpcId::Number(1999), json!({"ok": true}))
+            .unwrap();
+        assert_eq!(
+            peer.recv_traffic_timeout(Duration::ZERO)
+                .unwrap()
+                .thread_id
+                .as_deref(),
+            Some("owner")
+        );
+        assert_eq!(writer.0.lock().unwrap()[0]["id"], 0);
+        assert_eq!(writer.0.lock().unwrap()[1]["id"], 1999);
+        peer.mark_disconnected(RpcDisconnectReason::CleanEof);
+        assert!(peer
+            .inner
+            .protocol_state
+            .lock()
+            .unwrap()
+            .server_request_owners
+            .is_empty());
+        assert!(peer
+            .inner
+            .protocol_state
+            .lock()
+            .unwrap()
+            .server_request_order
+            .is_empty());
+    }
+
+    #[test]
+    fn server_response_uses_original_writer_generation_across_detach_and_resume() {
+        let (peer, _keep_open, _) = peer();
+        let temp = tempfile::tempdir().unwrap();
+        peer.set_protocol_owner_resolver(Arc::new(|_| Some("owner".into())));
+        let logs = temp.path().join(".pedelec-runtime/logs");
+        peer.register_protocol_log("owner", "test", temp.path());
+        dispatch_frame(&peer.inner, json!({"id": "old", "method": "server/ask"})).unwrap();
+        let original = std::fs::read_dir(&logs)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        peer.release_protocol_log("owner");
+        let renamed = temp.path().join("preserved.jsonl");
+        std::fs::rename(original, &renamed).unwrap();
+        assert!(std::fs::read_to_string(renamed)
+            .unwrap()
+            .contains("server/ask"));
+        peer.register_protocol_log("owner", "test", temp.path());
+        let current = std::fs::read_dir(&logs)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        // Keep the mock writer receiver alive via the peer's Arc.
+        peer.respond_success(
+            RpcId::String("old".into()),
+            json!({"sentinel": "old-response"}),
+        )
+        .unwrap();
+        dispatch_frame(&peer.inner, json!({"id": "new", "method": "server/ask"})).unwrap();
+        peer.respond_success(
+            RpcId::String("new".into()),
+            json!({"sentinel": "new-response"}),
+        )
+        .unwrap();
+        let contents = std::fs::read_to_string(&current).unwrap();
+        assert!(contents.contains("new-response"));
+        assert!(!contents.contains("old-response"));
+        peer.mark_disconnected(RpcDisconnectReason::CleanEof);
+        std::fs::remove_file(current).unwrap();
+    }
 }

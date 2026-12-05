@@ -7,8 +7,9 @@ use pedelec_ipc::{
 use pedelec_shared::paths::{app_launch_config_path, read_app_launch_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
-use std::io::{self, BufReader, Read, Write};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,8 @@ pub fn run() -> io::Result<()> {
 fn run_chrome_native_host(runtime_file_path: Option<PathBuf>) -> io::Result<()> {
     let mut stdin = io::stdin();
     let stdout = Arc::new(Mutex::new(io::stdout()));
-    let connection = Arc::new(Mutex::new(NativeConnectionState::default()));
+    let lifetime = NativeConnectionLifetime::default();
+    let connection = &lifetime.0;
 
     #[cfg(debug_assertions)]
     eprintln!("pedelec-native-host started");
@@ -87,7 +89,7 @@ fn run_chrome_native_host(runtime_file_path: Option<PathBuf>) -> io::Result<()> 
             let result = start_forward_subscription(
                 request.clone(),
                 Arc::clone(&stdout),
-                Arc::clone(&connection),
+                Arc::clone(connection),
                 runtime_file_path.as_deref(),
             );
             match result {
@@ -216,7 +218,7 @@ fn duplicate_subscription_response(
 
 #[derive(Debug, Default)]
 struct NativeConnectionState {
-    subscriptions: HashSet<NativeSubscriptionKey>,
+    subscriptions: HashMap<NativeSubscriptionKey, Option<TcpStream>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -225,19 +227,40 @@ struct NativeSubscriptionKey {
     caller_origin: Option<String>,
 }
 
+#[derive(Default)]
+struct NativeConnectionLifetime(Arc<Mutex<NativeConnectionState>>);
+
+impl Drop for NativeConnectionLifetime {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().close();
+    }
+}
+
 impl NativeConnectionState {
     fn mark_subscription(&mut self, thread_id: &str, caller_origin: Option<&str>) -> bool {
-        self.subscriptions.insert(NativeSubscriptionKey {
-            thread_id: thread_id.to_string(),
+        let key = NativeSubscriptionKey {
+            thread_id: thread_id.to_owned(),
             caller_origin: caller_origin.map(ToOwned::to_owned),
-        })
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.subscriptions.entry(key) {
+            entry.insert(None);
+            true
+        } else {
+            false
+        }
     }
 
     fn remove_subscription(&mut self, thread_id: &str, caller_origin: Option<&str>) {
         self.subscriptions.remove(&NativeSubscriptionKey {
-            thread_id: thread_id.to_string(),
+            thread_id: thread_id.to_owned(),
             caller_origin: caller_origin.map(ToOwned::to_owned),
         });
+    }
+
+    fn close(&mut self) {
+        for socket in self.subscriptions.drain().filter_map(|(_, socket)| socket) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -631,69 +654,68 @@ fn start_forward_subscription(
 
     let thread_id = subscription_thread_id(&request).unwrap_or_default();
     let caller_origin = request.caller_origin.clone();
-    thread::spawn(move || loop {
+    let socket = reader
+        .get_ref()
+        .try_clone()
+        .map_err(core_subscription_error)?;
+    let key = NativeSubscriptionKey {
+        thread_id,
+        caller_origin,
+    };
+    if let Some(slot) = connection.lock().unwrap().subscriptions.get_mut(&key) {
+        *slot = Some(socket);
+    }
+    thread::spawn(move || forward_subscription(reader, stdout, connection, key));
+    Ok(true)
+}
+
+fn forward_subscription(
+    mut reader: impl BufRead,
+    output: Arc<Mutex<impl Write>>,
+    connection: Arc<Mutex<NativeConnectionState>>,
+    key: NativeSubscriptionKey,
+) {
+    let closed = loop {
         let line = match read_bounded_json_line(&mut reader) {
             Ok(line) => line,
             Err(err) => {
-                connection
-                    .lock()
-                    .unwrap()
-                    .remove_subscription(&thread_id, caller_origin.as_deref());
-                let response = subscription_closed_notification(
-                    &thread_id,
-                    PedelecError::with_details(
-                        error_codes::NATIVE_CONNECTION_CLOSED,
-                        "Core IPC subscription closed",
-                        serde_json::json!({ "error": err.to_string() }),
-                    ),
-                );
-                if let Ok(mut stdout) = stdout.lock() {
-                    let _ = write_chrome_message(&mut *stdout, &response);
-                }
-                break;
+                break Some(PedelecError::with_details(
+                    error_codes::NATIVE_CONNECTION_CLOSED,
+                    "Core IPC subscription closed",
+                    serde_json::json!({ "error": err.to_string() }),
+                ))
             }
         };
-
         let message: Value = match serde_json::from_slice(&line) {
             Ok(message) => message,
             Err(err) => {
-                let response = subscription_closed_notification(
-                    &thread_id,
-                    PedelecError::with_details(
-                        error_codes::IPC_UNAVAILABLE,
-                        "Core IPC event was not valid JSON",
-                        serde_json::json!({ "error": err.to_string() }),
-                    ),
-                );
-                connection
-                    .lock()
-                    .unwrap()
-                    .remove_subscription(&thread_id, caller_origin.as_deref());
-                if let Ok(mut stdout) = stdout.lock() {
-                    let _ = write_chrome_message(&mut *stdout, &response);
-                }
-                break;
+                break Some(PedelecError::with_details(
+                    error_codes::IPC_UNAVAILABLE,
+                    "Core IPC event was not valid JSON",
+                    serde_json::json!({ "error": err.to_string() }),
+                ))
             }
         };
-
-        if let Ok(mut stdout) = stdout.lock() {
-            if write_chrome_message(&mut *stdout, &message).is_err() {
-                connection
-                    .lock()
-                    .unwrap()
-                    .remove_subscription(&thread_id, caller_origin.as_deref());
-                break;
-            }
-        } else {
-            connection
-                .lock()
-                .unwrap()
-                .remove_subscription(&thread_id, caller_origin.as_deref());
-            break;
+        if output.lock().map_or(true, |mut output| {
+            write_chrome_message(&mut *output, &message).is_err()
+        }) {
+            break None;
         }
-    });
-
-    Ok(true)
+    };
+    let was_registered = connection
+        .lock()
+        .unwrap()
+        .subscriptions
+        .remove(&key)
+        .is_some();
+    if let Some(error) = closed.filter(|_| was_registered) {
+        if let Ok(mut output) = output.lock() {
+            let _ = write_chrome_message(
+                &mut *output,
+                &subscription_closed_notification(&key.thread_id, error),
+            );
+        }
+    }
 }
 
 fn subscription_closed_notification(thread_id: &str, error: PedelecError) -> Value {
@@ -1299,17 +1321,74 @@ mod tests {
     }
 
     #[test]
+    fn core_eof_drains_native_events_and_unregisters_the_forwarder() {
+        let connection = Arc::new(Mutex::new(NativeConnectionState::default()));
+        assert!(connection.lock().unwrap().mark_subscription("ended", None));
+        assert!(connection.lock().unwrap().mark_subscription("other", None));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let events = b"{\"type\":\"thread_event\",\"event\":{\"type\":\"ended\",\"seq\":1}}\n";
+        forward_subscription(
+            std::io::Cursor::new(events),
+            Arc::clone(&output),
+            Arc::clone(&connection),
+            NativeSubscriptionKey {
+                thread_id: "ended".into(),
+                caller_origin: None,
+            },
+        );
+        let mut state = connection.lock().unwrap();
+        assert_eq!(state.subscriptions.len(), 1);
+        assert!(state.mark_subscription("ended", None));
+        let output = output.lock().unwrap();
+        let mut reader = std::io::Cursor::new(&*output);
+        let event = read_chrome_message(&mut reader).unwrap().unwrap().unwrap();
+        assert_eq!(event["event"]["type"], "ended");
+        let closed = read_chrome_message(&mut reader).unwrap().unwrap().unwrap();
+        assert_eq!(closed["type"], "thread_subscription_closed");
+        assert_eq!(closed["threadId"], "ended");
+        assert_eq!(
+            closed["error"]["code"],
+            error_codes::NATIVE_CONNECTION_CLOSED
+        );
+        assert!(read_chrome_message(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn native_disconnect_shuts_down_idle_subscription_sockets() {
+        let lifetime = NativeConnectionLifetime::default();
+        let connection = Arc::clone(&lifetime.0);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let key = NativeSubscriptionKey {
+            thread_id: "idle".into(),
+            caller_origin: None,
+        };
+        connection
+            .lock()
+            .unwrap()
+            .subscriptions
+            .insert(key, Some(socket));
+        drop(lifetime);
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        assert!(connection.lock().unwrap().subscriptions.is_empty());
+    }
+
+    #[test]
     fn closed_subscription_can_be_readded_without_removing_unrelated_members() {
         let mut state = NativeConnectionState::default();
         assert!(state.mark_subscription("thread_a", Some("https://app.example.com")));
         assert!(state.mark_subscription("thread_b", Some("https://app.example.com")));
 
         state.remove_subscription("thread_a", Some("https://app.example.com"));
-        assert!(!state.subscriptions.contains(&NativeSubscriptionKey {
+        assert!(!state.subscriptions.contains_key(&NativeSubscriptionKey {
             thread_id: "thread_a".into(),
             caller_origin: Some("https://app.example.com".into()),
         }));
-        assert!(state.subscriptions.contains(&NativeSubscriptionKey {
+        assert!(state.subscriptions.contains_key(&NativeSubscriptionKey {
             thread_id: "thread_b".into(),
             caller_origin: Some("https://app.example.com".into()),
         }));

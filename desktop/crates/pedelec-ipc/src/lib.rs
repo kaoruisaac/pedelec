@@ -30,7 +30,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -448,7 +448,6 @@ pub struct CodexRuntimeDispatcher {
     members: Arc<Mutex<HashSet<String>>>,
     event_pumps: Arc<Mutex<HashSet<u64>>>,
     traffic_pumps: Arc<Mutex<HashSet<u64>>>,
-    stopped_generations: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl CodexRuntimeDispatcher {
@@ -465,7 +464,6 @@ impl CodexRuntimeDispatcher {
             members: Arc::new(Mutex::new(HashSet::new())),
             event_pumps: Arc::new(Mutex::new(HashSet::new())),
             traffic_pumps: Arc::new(Mutex::new(HashSet::new())),
-            stopped_generations: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -681,7 +679,6 @@ impl CodexRuntimeDispatcher {
         let runtime = Arc::clone(&self.core_runtime);
         let current_controller = Arc::clone(&self.typed_controller);
         let event_pumps = Arc::clone(&self.event_pumps);
-        let stopped_generations = Arc::clone(&self.stopped_generations);
         let members = Arc::clone(&self.members);
         let generation = controller.generation();
         thread::spawn(move || {
@@ -961,13 +958,7 @@ impl CodexRuntimeDispatcher {
                         if let Ok(mut core) = runtime.lock() {
                             crate::selection::fail_bound_runtime(&mut core, &members, None, error);
                         }
-                        mark_runtime_stopped(
-                            &runtime,
-                            &stopped_generations,
-                            generation,
-                            pid,
-                            "runtime disconnected",
-                        );
+                        mark_runtime_stopped(&runtime, &controller, "runtime disconnected");
                         break;
                     }
                     CodexRuntimeEvent::Notification { .. } => {}
@@ -1307,15 +1298,7 @@ impl CodexRuntimeDispatcher {
             .ok()
             .and_then(|controller| controller.clone());
         if let Some(controller) = controller {
-            let generation = controller.generation();
-            let process_id = controller.process_id();
-            mark_runtime_stopped(
-                &self.core_runtime,
-                &self.stopped_generations,
-                generation,
-                process_id,
-                "desktop shutdown",
-            );
+            mark_runtime_stopped(&self.core_runtime, &controller, "desktop shutdown");
         }
     }
 
@@ -1453,31 +1436,16 @@ pub(crate) fn record_protocol_traffic(
 
 fn mark_runtime_stopped(
     runtime: &SharedCoreRuntime,
-    stopped_generations: &Mutex<HashSet<u64>>,
-    generation: u64,
-    process_id: u32,
+    controller: &CodexAppServerController,
     reason: &str,
 ) {
-    let should_emit = stopped_generations
-        .lock()
-        .map(|mut generations| {
-            if !generations.insert(generation) {
-                return false;
-            }
-            if generations.len() > 2048 {
-                generations.clear();
-                generations.insert(generation);
-            }
-            true
-        })
-        .unwrap_or(true);
-    if should_emit {
+    if controller.claim_stopped_diagnostic() {
         record_runtime_diagnostic(
             runtime,
             ProviderRuntimeDiagnostic::ProviderRuntimeStopped {
                 provider: pedelec_core::ProviderCode::Codex,
-                runtime_generation: generation,
-                process_id,
+                runtime_generation: controller.generation(),
+                process_id: controller.process_id(),
                 reason: reason.to_string(),
             },
         );
@@ -2351,6 +2319,18 @@ pub fn read_bounded_json_line<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>>
     Ok(output)
 }
 
+struct CoreIpcConnectionLifetime {
+    socket: TcpStream,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for CoreIpcConnectionLifetime {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
 fn handle_core_ipc_connection(
     stream: TcpStream,
     runtime: SharedCoreRuntime,
@@ -2359,6 +2339,10 @@ fn handle_core_ipc_connection(
     deno_dispatcher: Arc<dyn DenoRuntimeDispatcher>,
     tool_call_request_cache: Arc<CoreIpcToolCallRequestCache>,
 ) -> io::Result<()> {
+    let connection = CoreIpcConnectionLifetime {
+        socket: stream.try_clone()?,
+        closed: Arc::new(AtomicBool::new(false)),
+    };
     let reader_stream = stream.try_clone()?;
     let mut reader = BufReader::new(reader_stream);
     let writer = Arc::new(Mutex::new(stream));
@@ -2419,13 +2403,23 @@ fn handle_core_ipc_connection(
         };
 
         if request.r#type == "subscribe_thread" {
+            connection
+                .socket
+                .set_write_timeout(Some(Duration::from_secs(5)))?;
             let (response, subscription) = handle_subscribe_thread(&request, &runtime);
             {
                 let mut writer = writer.lock().unwrap();
                 write_core_ipc_response(&mut *writer, &response, Some(&request.r#type))?;
             }
             if let Some(subscription) = subscription {
-                spawn_thread_subscription_forwarder(subscription, Arc::clone(&writer));
+                spawn_thread_subscription_forwarder(
+                    subscription,
+                    Arc::clone(&writer),
+                    CoreIpcConnectionLifetime {
+                        socket: connection.socket.try_clone()?,
+                        closed: Arc::clone(&connection.closed),
+                    },
+                );
             }
             continue;
         }
@@ -3236,10 +3230,16 @@ fn handle_subscribe_thread(
 fn spawn_thread_subscription_forwarder(
     subscription: ThreadSubscription,
     writer: Arc<Mutex<TcpStream>>,
-) {
+    connection: CoreIpcConnectionLifetime,
+) -> thread::JoinHandle<()> {
     let cutoff = subscription.snapshot.latest_seq;
     thread::spawn(move || {
-        while let Ok(event) = subscription.events.recv() {
+        while !connection.closed.load(Ordering::Acquire) {
+            let event = match subscription.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             if event.seq() <= cutoff {
                 continue;
             }
@@ -3254,7 +3254,8 @@ fn spawn_thread_subscription_forwarder(
                 break;
             }
         }
-    });
+        drop(connection);
+    })
 }
 
 fn authorize_thread_request(
@@ -3436,6 +3437,16 @@ pub fn start_provider_turn_with_dispatcher(
 ) -> Result<pedelec_core::SendTextOutput, PedelecError> {
     wait_for_provider_readiness(&runtime)?;
     let thread_id = input.thread_id.clone();
+    let admission = runtime
+        .lock()
+        .unwrap()
+        .provider_admission_lock(&thread_id)?;
+    let _admission = admission.try_lock().map_err(|_| {
+        PedelecError::new(
+            error_codes::THREAD_BUSY,
+            "provider admission is in progress",
+        )
+    })?;
     let start = runtime.lock().unwrap().begin_send_text_intent(input)?;
     dispatch_provider_execution(runtime, persistent_dispatcher, thread_id, start.intent)?;
     Ok(start.output)
@@ -3459,6 +3470,16 @@ pub fn start_debug_provider_turn_with_dispatcher(
 ) -> Result<pedelec_core::SendTextOutput, PedelecError> {
     wait_for_provider_readiness(&runtime)?;
     let thread_id = input.thread_id.clone();
+    let admission = runtime
+        .lock()
+        .unwrap()
+        .provider_admission_lock(&thread_id)?;
+    let _admission = admission.try_lock().map_err(|_| {
+        PedelecError::new(
+            error_codes::THREAD_BUSY,
+            "provider admission is in progress",
+        )
+    })?;
     let start = runtime
         .lock()
         .unwrap()
@@ -3485,6 +3506,16 @@ pub fn prepare_provider_session_with_dispatcher(
 ) -> Result<PrepareThreadOutput, PedelecError> {
     wait_for_provider_readiness(&runtime)?;
     let thread_id = input.thread_id.clone();
+    let admission = runtime
+        .lock()
+        .unwrap()
+        .provider_admission_lock(&thread_id)?;
+    let _admission = admission.try_lock().map_err(|_| {
+        PedelecError::new(
+            error_codes::THREAD_BUSY,
+            "provider admission is in progress",
+        )
+    })?;
     let start = runtime.lock().unwrap().begin_prepare_thread_intent(input)?;
     let Some(intent) = start.intent else {
         return Ok(start.output);
@@ -3512,20 +3543,22 @@ pub fn end_thread_with_dispatchers(
     deno_dispatcher: Arc<dyn DenoRuntimeDispatcher>,
     input: EndThreadInput,
 ) -> Result<(), PedelecError> {
-    // A thread end is also a Deno cancellation boundary.  Cancel before
-    // asking the provider runtime to unsubscribe so no child can outlive the
-    // subsequent Core transition to Ended.
-    deno_dispatcher.cancel_thread(&input.thread_id);
+    let Some(admission) = runtime
+        .lock()
+        .unwrap()
+        .reserve_end_dispatch(&input.thread_id)?
+    else {
+        return Ok(());
+    };
+    let _admission = admission.lock().unwrap();
     let start = runtime.lock().unwrap().begin_end_thread(input)?;
-    let thread_id = start.thread_id.clone();
+    deno_dispatcher.cancel_thread(&start.thread_id);
     let dispatch_result = persistent_dispatcher.dispatch(start.execution);
-    if let Err(error) = dispatch_result {
-        // End is a safety operation: a failed unsubscribe must not leave the
-        // Pedelec thread permanently in Stopping.
-        runtime.lock().unwrap().finish_end_thread(&thread_id)?;
-        return Err(error);
-    }
-    runtime.lock().unwrap().finish_end_thread(&thread_id)
+    runtime
+        .lock()
+        .unwrap()
+        .finish_end_thread(&start.thread_id)?;
+    dispatch_result
 }
 
 /// Admits a soft stop and returns its acknowledgement at once. The provider
@@ -6010,3 +6043,6 @@ mod deno_ipc_tests {
 #[cfg(test)]
 #[path = "../../../tauri/src/pedelec_ipc/tests/mod.rs"]
 mod tauri_ipc_tests;
+
+#[cfg(test)]
+mod session_retention_tests;

@@ -243,12 +243,25 @@ impl DenoRuntimeOwner {
 
     fn dispatch_intent(&self, intent: DenoExecutionIntent) -> Result<DenoRunOutput, PedelecError> {
         let execution_id = execution_label(&intent);
+        if intent.session_ended() {
+            return Err(cancelled_error(
+                &execution_id,
+                Ok(CapturedOutput::default()),
+            ));
+        }
         let (registry_id, run) = self.reserve_run(&intent)?;
         let _registration = ActiveRunRegistration {
             owner: self.clone(),
             execution_id: registry_id,
             run: Arc::clone(&run),
         };
+
+        if intent.session_ended() {
+            return Err(cancelled_error(
+                &execution_id,
+                Ok(CapturedOutput::default()),
+            ));
+        }
 
         let runtime = self.managed_runtime()?;
         validate_executable_path(&runtime.executable_path, &execution_id)?;
@@ -369,7 +382,7 @@ impl DenoRuntimeOwner {
             *child_slot = Some(child);
         }
 
-        if run.cancel_requested.load(Ordering::Acquire) {
+        if intent.session_ended() || run.cancel_requested.load(Ordering::Acquire) {
             let _ = terminate_active_child(&run);
         }
 
@@ -391,7 +404,7 @@ impl DenoRuntimeOwner {
                     &run,
                 ));
             }
-            if run.cancel_requested.load(Ordering::Acquire) {
+            if intent.session_ended() || run.cancel_requested.load(Ordering::Acquire) {
                 let _ = terminate_active_child(&run);
                 let capture = collect_captures(stdout_rx, stderr_rx);
                 return Err(with_cleanup_diagnostics(
@@ -1011,7 +1024,7 @@ fn deno_unavailable_error(
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CapturedOutput {
     stdout: String,
     stderr: String,
@@ -1177,6 +1190,7 @@ mod tests {
         DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: "thread-deno-test".into(),
             owner: DenoExecutionOwner::Thread {
                 thread_id: "thread-deno-test".into(),
@@ -1195,6 +1209,7 @@ mod tests {
         DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: "thread-deno-test".into(),
             owner: DenoExecutionOwner::Thread {
                 thread_id: "thread-deno-test".into(),
@@ -1654,6 +1669,7 @@ mod tests {
         DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: String::new(),
             owner: DenoExecutionOwner::Workspace {
                 workspace_id: workspace_id.into(),
@@ -1763,6 +1779,7 @@ mod tests {
             thread_owner.dispatch_intent(DenoExecutionIntent {
                 runtime_full_access: false,
                 runtime_authorization: None,
+                session_lifetime: None,
                 thread_id: "agent-thread".into(),
                 owner: DenoExecutionOwner::Thread {
                     thread_id: "agent-thread".into(),
@@ -1877,6 +1894,7 @@ mod tests {
         let error = PreparedDenoExecution::prepare(&DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: "thread-deno-test".into(),
             owner: DenoExecutionOwner::Thread {
                 thread_id: "thread-deno-test".into(),
@@ -1903,6 +1921,7 @@ mod tests {
         let error = PreparedDenoExecution::prepare(&DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: "thread-deno-test".into(),
             owner: DenoExecutionOwner::Thread {
                 thread_id: "thread-deno-test".into(),
@@ -1935,6 +1954,7 @@ mod tests {
         let prepared = PreparedDenoExecution::prepare(&DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: "thread-deno-test".into(),
             owner: DenoExecutionOwner::Thread {
                 thread_id: "thread-deno-test".into(),
@@ -1985,6 +2005,7 @@ mod tests {
         let error = PreparedDenoExecution::prepare(&DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: "thread-deno-test".into(),
             owner: DenoExecutionOwner::Thread {
                 thread_id: "thread-deno-test".into(),
@@ -2147,6 +2168,7 @@ mod tests {
         DenoExecutionIntent {
             runtime_full_access: false,
             runtime_authorization: None,
+            session_lifetime: None,
             thread_id: String::new(),
             owner: DenoExecutionOwner::Workspace {
                 workspace_id: "workspace-runtime".into(),

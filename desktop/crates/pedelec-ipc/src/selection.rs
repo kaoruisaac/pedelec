@@ -140,6 +140,12 @@ impl<D> SelectionRouter<D> {
             state
                 .current_generations
                 .get(&selection.runtime_key())
+                .filter(|key| {
+                    state
+                        .generations
+                        .get(*key)
+                        .is_some_and(|dispatcher| healthy(dispatcher))
+                })
                 .cloned()
         });
         let obsolete = state

@@ -648,19 +648,16 @@ impl AcpController {
         let (events_tx, events_rx) = mpsc::channel();
         let worker_events_tx = events_tx.clone();
         let mappings = Arc::new(Mutex::new(AcpMappings::default()));
-        transport.set_protocol_owner_resolver({
+        transport.set_scoped_protocol_owner_resolver({
             let mappings = Arc::clone(&mappings);
-            Arc::new(move |frame: &Value| {
+            Arc::new(move |frame, logger| {
                 let provider_session_id = frame
                     .get("params")
                     .and_then(|params| params.get("sessionId"))
                     .and_then(Value::as_str)?;
-                mappings
-                    .lock()
-                    .ok()?
-                    .provider_to_pedelec
-                    .get(provider_session_id)
-                    .cloned()
+                let mappings = mappings.lock().ok()?;
+                let thread_id = mappings.provider_to_pedelec.get(provider_session_id)?;
+                Some(logger.owner(thread_id.clone()))
             })
         });
         let healthy = Arc::new(AtomicBool::new(true));
@@ -713,6 +710,10 @@ impl AcpController {
         self.transport.process_id()
     }
 
+    pub fn claim_stopped_diagnostic(&self) -> bool {
+        self.transport.claim_stopped_diagnostic()
+    }
+
     pub fn generation(&self) -> u64 {
         self.transport.generation()
     }
@@ -762,8 +763,11 @@ impl AcpController {
             ));
         }
 
-        self.transport
-            .register_protocol_log(pedelec_thread_id, &self.provider_label, &config.cwd);
+        let log = self.transport.register_session_protocol_log(
+            pedelec_thread_id,
+            &self.provider_label,
+            &config.cwd,
+        );
         let cwd = path_for_external_use(&config.cwd);
         let (method, params) = match persisted_provider_session_id {
             Some(session_id) => {
@@ -824,20 +828,22 @@ impl AcpController {
                 session_id.to_string()
             }
         };
-        self.register_session(pedelec_thread_id, &provider_session_id)?;
-        self.mappings
-            .lock()
-            .expect("ACP mappings mutex poisoned")
-            .session_config_options
-            .insert(
+        {
+            let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
+            if !self.is_healthy() {
+                return Err(AcpRuntimeError::RuntimeDisconnected {
+                    operation: method.into(),
+                    message: "ACP runtime disconnected while attaching the session".into(),
+                });
+            }
+            Self::register_session(&mut mappings, pedelec_thread_id, &provider_session_id)?;
+            mappings.session_config_options.insert(
                 provider_session_id.clone(),
                 response
                     .get("configOptions")
                     .cloned()
                     .unwrap_or_else(|| json!([])),
             );
-        {
-            let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
             mappings.session_modes.insert(
                 provider_session_id.clone(),
                 response.get("modes").cloned().unwrap_or_else(|| json!({})),
@@ -870,6 +876,7 @@ impl AcpController {
             provider_session_id: provider_session_id.clone(),
             config_options: response.get("configOptions").cloned(),
         });
+        log.attached();
         Ok(provider_session_id)
     }
 
@@ -1070,6 +1077,7 @@ impl AcpController {
         if let Some(provider_session_id) = provider_session_id {
             self.unregister_session(pedelec_thread_id, &provider_session_id);
         }
+        self.transport.release_protocol_log(pedelec_thread_id);
     }
 
     pub fn set_config_option(
@@ -1102,11 +1110,10 @@ impl AcpController {
             )
             .map_err(|error| request_error("session/set_config_option", error))?;
         if let Some(config_options) = response.get("configOptions").cloned() {
-            self.mappings
-                .lock()
-                .expect("ACP mappings mutex poisoned")
-                .session_config_options
-                .insert(provider_session_id.to_string(), config_options);
+            let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
+            if let Some(current) = mappings.session_config_options.get_mut(provider_session_id) {
+                *current = config_options;
+            }
         }
         Ok(response)
     }
@@ -1155,11 +1162,11 @@ impl AcpController {
             )
             .map_err(|error| request_error("session/set_mode", error))?;
         let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
-        let modes = mappings
+        if let Some(object) = mappings
             .session_modes
-            .entry(provider_session_id.to_string())
-            .or_insert_with(|| json!({}));
-        if let Some(object) = modes.as_object_mut() {
+            .get_mut(provider_session_id)
+            .and_then(Value::as_object_mut)
+        {
             object.insert("currentModeId".into(), Value::String(mode_id.to_string()));
         }
         Ok(response)
@@ -1188,6 +1195,7 @@ impl AcpController {
     pub fn detach_session(&self, pedelec_thread_id: &str) -> Result<(), AcpRuntimeError> {
         let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
         let Some(provider_id) = mappings.pedelec_to_provider.get(pedelec_thread_id).cloned() else {
+            self.transport.release_protocol_log(pedelec_thread_id);
             return Ok(());
         };
         if mappings.pending_turns.contains_key(&provider_id) {
@@ -1201,6 +1209,7 @@ impl AcpController {
         mappings.session_config_options.remove(&provider_id);
         mappings.session_modes.remove(&provider_id);
         mappings.session_origins.remove(&provider_id);
+        self.transport.release_protocol_log(pedelec_thread_id);
         Ok(())
     }
 
@@ -1237,11 +1246,10 @@ impl AcpController {
     }
 
     fn register_session(
-        &self,
+        mappings: &mut AcpMappings,
         pedelec_thread_id: &str,
         provider_session_id: &str,
     ) -> Result<(), AcpRuntimeError> {
-        let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
         if let Some(existing) = mappings.provider_to_pedelec.get(provider_session_id) {
             if existing != pedelec_thread_id {
                 return Err(protocol_error(
@@ -1279,6 +1287,7 @@ impl AcpController {
         mappings.session_modes.remove(provider_session_id);
         mappings.session_origins.remove(provider_session_id);
         mappings.pending_turns.remove(provider_session_id);
+        self.transport.release_protocol_log(pedelec_thread_id);
     }
 
     fn detach_session_attachment(&self, pedelec_thread_id: &str, provider_session_id: &str) {
@@ -1296,6 +1305,7 @@ impl AcpController {
         mappings.session_config_options.remove(provider_session_id);
         mappings.session_modes.remove(provider_session_id);
         mappings.session_origins.remove(provider_session_id);
+        self.transport.release_protocol_log(pedelec_thread_id);
     }
 
     fn remove_pending_turn(&self, provider_session_id: &str, local_turn_id: Option<&str>) {
@@ -1399,36 +1409,35 @@ impl AcpController {
 
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
-        let mut revision = mappings
+        let Some(mut revision) = mappings
             .pending_turns
             .get(provider_session_id)
+            .filter(|turn| turn.local_turn_id == local_turn_id)
             .map(|turn| turn.update_revision)
-            .unwrap_or_default();
+        else {
+            return;
+        };
         while Instant::now() < deadline {
             let changed = Arc::clone(&mappings.turn_changed);
             let (next, wait) = changed
                 .wait_timeout(mappings, Duration::from_millis(20))
                 .expect("ACP mappings mutex poisoned while awaiting final updates");
             mappings = next;
-            let next_revision = mappings
+            let Some(next_revision) = mappings
                 .pending_turns
                 .get(provider_session_id)
+                .filter(|turn| turn.local_turn_id == local_turn_id)
                 .map(|turn| turn.update_revision)
-                .unwrap_or(revision);
+            else {
+                return;
+            };
             if wait.timed_out() && next_revision == revision {
                 break;
             }
             revision = next_revision;
         }
-        let Some(turn) = mappings.pending_turns.remove(provider_session_id) else {
-            // A disconnect or end operation won the race while we were
-            // waiting for final updates. Do not emit a second terminal event.
-            return;
-        };
+        let turn = mappings.pending_turns.remove(provider_session_id).unwrap();
         mappings.turn_changed.notify_all();
-        if turn.local_turn_id != local_turn_id {
-            return;
-        }
         // A Pedelec user turn has one assistant-message terminal event. Keep
         // provider message ids only for aggregation/replacement; do not leak
         // provider segmentation as duplicate final chat messages.
@@ -1495,8 +1504,6 @@ impl AcpController {
                 // disconnected event. Timeouts and provider rejections remain
                 // ordinary request failures and settle this turn exactly once.
                 if is_transport_disconnect(&error) {
-                    let mut mappings = self.mappings.lock().expect("ACP mappings mutex poisoned");
-                    mappings.pending_turns.remove(provider_session_id);
                     return;
                 }
                 let _ = sender.send(AcpRuntimeEvent::TurnCompleted {
@@ -3235,7 +3242,16 @@ mod tests {
             )
             .unwrap();
         let _ = controller.recv_event_timeout(Duration::from_secs(2));
+        assert_eq!(controller.transport.protocol_writer_count(), 1);
         controller.detach_session("thread-1").unwrap();
+        assert_eq!(controller.transport.protocol_writer_count(), 0);
+        let mappings = controller.mappings.lock().unwrap();
+        assert!(mappings.pedelec_to_provider.is_empty());
+        assert!(mappings.provider_to_pedelec.is_empty());
+        assert!(mappings.session_config_options.is_empty());
+        assert!(mappings.session_modes.is_empty());
+        assert!(mappings.session_origins.is_empty());
+        drop(mappings);
         assert!(controller.is_healthy());
         assert!(!fixture
             .frames()

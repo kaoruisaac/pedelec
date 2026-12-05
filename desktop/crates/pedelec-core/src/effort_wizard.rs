@@ -1044,12 +1044,12 @@ mod tests {
         let manifest = bundled_effort_wizard_manifest().unwrap();
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.providers.len(), 4);
-        assert_eq!(manifest.providers[&WizardProviderCode::Codex].revision, 4);
+        assert_eq!(manifest.providers[&WizardProviderCode::Codex].revision, 5);
         assert_eq!(manifest.providers[&WizardProviderCode::Claude].revision, 4);
         assert_eq!(manifest.providers[&WizardProviderCode::Cursor].revision, 5);
         assert_eq!(
             manifest.providers[&WizardProviderCode::Antigravity].revision,
-            3
+            4
         );
         assert_eq!(
             manifest.providers[&WizardProviderCode::Codex].profiles.low,
@@ -1059,10 +1059,26 @@ mod tests {
             manifest.providers[&WizardProviderCode::Codex].profiles.high,
             vec![
                 "-m",
-                "gpt-6-astra",
+                "gpt-6.2-astra",
                 "-c",
                 "model_reasoning_effort=\"medium\""
             ]
+        );
+        assert_eq!(
+            manifest.providers[&WizardProviderCode::Codex]
+                .profiles
+                .default,
+            vec!["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=\"high\""]
+        );
+        assert_eq!(
+            manifest.providers[&WizardProviderCode::Codex].probes[0].args,
+            manifest.providers[&WizardProviderCode::Codex].profiles.high
+        );
+        assert_eq!(
+            manifest.providers[&WizardProviderCode::Codex].probes[1].args,
+            manifest.providers[&WizardProviderCode::Codex]
+                .profiles
+                .default
         );
         assert_eq!(
             manifest.providers[&WizardProviderCode::Claude]
@@ -1104,8 +1120,19 @@ mod tests {
             manifest.providers[&WizardProviderCode::Antigravity]
                 .profiles
                 .default,
-            vec!["--model", "gemini-3.8-flash", "--effort", "high"]
+            vec!["--model", "gemini-4-hydrogen", "--effort", "high"]
         );
+        let antigravity = &manifest.providers[&WizardProviderCode::Antigravity];
+        assert_eq!(
+            antigravity.profiles.low,
+            vec!["--model", "gemini-4-hydrogen", "--effort", "low"]
+        );
+        assert_eq!(
+            antigravity.profiles.high,
+            vec!["--model", "gemini-4-neon", "--effort", "high"]
+        );
+        assert_eq!(antigravity.probes[0].args, antigravity.profiles.high);
+        assert_eq!(antigravity.probes[1].args, antigravity.profiles.default);
     }
 
     #[test]

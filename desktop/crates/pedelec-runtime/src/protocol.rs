@@ -19,7 +19,20 @@ pub struct ProtocolTrafficRecord {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProtocolTrafficLogger {
-    writers: Arc<Mutex<HashMap<String, std::fs::File>>>,
+    writers: Arc<Mutex<HashMap<String, (Uuid, std::fs::File)>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProtocolOwner {
+    pub(crate) thread_id: String,
+    generation: Option<Uuid>,
+}
+
+impl ProtocolOwner {
+    pub(crate) fn without_writer(mut self) -> Self {
+        self.generation = None;
+        self
+    }
 }
 
 fn redact_provider_artifact_ingress(value: &mut Value) {
@@ -64,12 +77,8 @@ fn redact_provider_artifact_ingress(value: &mut Value) {
 
 impl ProtocolTrafficLogger {
     pub fn register_protocol_log(&self, owner: &str, provider: &str, workspace: &Path) {
-        if self
-            .writers
-            .lock()
-            .expect("protocol log mutex poisoned")
-            .contains_key(owner)
-        {
+        let mut writers = self.writers.lock().expect("protocol log mutex poisoned");
+        if writers.contains_key(owner) {
             return;
         }
         let logs_root = workspace.join(".pedelec-runtime").join("logs");
@@ -94,11 +103,39 @@ impl ProtocolTrafficLogger {
         let Ok(file) = OpenOptions::new().create_new(true).append(true).open(path) else {
             return;
         };
+        writers.insert(owner.to_owned(), (Uuid::new_v4(), file));
+    }
+
+    pub(crate) fn release_owner(&self, owner: &str) {
         self.writers
             .lock()
             .expect("protocol log mutex poisoned")
-            .entry(owner.to_string())
-            .or_insert(file);
+            .remove(owner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_count(&self) -> usize {
+        self.writers.lock().unwrap().len()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.writers
+            .lock()
+            .expect("protocol log mutex poisoned")
+            .clear();
+    }
+
+    pub(crate) fn owner(&self, thread_id: String) -> ProtocolOwner {
+        let generation = self
+            .writers
+            .lock()
+            .expect("protocol log mutex poisoned")
+            .get(&thread_id)
+            .map(|(generation, _)| *generation);
+        ProtocolOwner {
+            thread_id,
+            generation,
+        }
     }
 
     pub fn capture(
@@ -109,8 +146,20 @@ impl ProtocolTrafficLogger {
         owner: Option<&str>,
         unmatched: bool,
     ) -> ProtocolTrafficRecord {
+        let owner = owner.map(|owner| self.owner(owner.to_owned()));
+        self.capture_for_owner(direction, kind, message, owner.as_ref(), unmatched)
+    }
+
+    pub(crate) fn capture_for_owner(
+        &self,
+        direction: &str,
+        kind: &str,
+        message: &Value,
+        owner: Option<&ProtocolOwner>,
+        unmatched: bool,
+    ) -> ProtocolTrafficRecord {
         let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let thread_id = owner.map(str::to_string);
+        let thread_id = owner.map(|owner| owner.thread_id.clone());
         let mut safe_message = message.clone();
         redact_provider_artifact_ingress(&mut safe_message);
         let record = ProtocolTrafficRecord {
@@ -129,7 +178,7 @@ impl ProtocolTrafficLogger {
             "ts": ts,
             "direction": direction,
             "kind": kind,
-            "threadId": owner,
+            "threadId": owner.thread_id,
             "message": safe_message,
         });
         let Ok(mut bytes) = serde_json::to_vec(&jsonl_record) else {
@@ -137,9 +186,12 @@ impl ProtocolTrafficLogger {
         };
         bytes.push(b'\n');
         let mut writers = self.writers.lock().expect("protocol log mutex poisoned");
-        let Some(writer) = writers.get_mut(owner) else {
+        let Some((generation, writer)) = writers.get_mut(&owner.thread_id) else {
             return record;
         };
+        if owner.generation != Some(*generation) {
+            return record;
+        }
         let _ = writer.write_all(&bytes);
         let _ = writer.flush();
         record

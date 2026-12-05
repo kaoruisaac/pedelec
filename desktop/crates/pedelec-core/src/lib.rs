@@ -8,9 +8,10 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use url::Url;
 use uuid::Uuid;
@@ -20,6 +21,8 @@ pub use effort_wizard::*;
 
 #[cfg(test)]
 mod runtime_access_tests;
+#[cfg(test)]
+mod session_retention_tests;
 
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
@@ -430,6 +433,8 @@ pub struct FileUploadTicket {
     pub token_hash: String,
     pub expires_at: DateTime<Utc>,
     pub state: FileUploadState,
+    terminal_at: Option<DateTime<Utc>>,
+    transport: Option<Arc<TcpStream>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,6 +460,69 @@ pub struct FileDownloadTicket {
     pub token_hash: String,
     pub expires_at: DateTime<Utc>,
     pub state: FileDownloadState,
+    terminal_at: Option<DateTime<Utc>>,
+    transport: Option<Arc<TcpStream>>,
+}
+
+const MAX_TERMINAL_TRANSFER_TICKETS: usize = 256;
+const TERMINAL_TRANSFER_GRACE_SECONDS: i64 = 60;
+
+macro_rules! terminal_transfer_state {
+    ($ticket:ty, $state:ident) => {
+        impl $ticket {
+            /// Keep a cancellable handle only while the HTTP request is admitted.
+            pub fn bind_transport(&mut self, socket: &TcpStream) -> io::Result<()> {
+                self.transport = Some(Arc::new(socket.try_clone()?));
+                Ok(())
+            }
+
+            fn cancel(&mut self) {
+                if let Some(socket) = self.transport.take() {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+                self.finish($state::Failed);
+            }
+
+            pub fn finish(&mut self, state: $state) {
+                self.finish_at(state, Utc::now());
+            }
+
+            fn finish_at(&mut self, state: $state, now: DateTime<Utc>) {
+                debug_assert!(matches!(
+                    state,
+                    $state::Completed | $state::Failed | $state::Expired
+                ));
+                if self.terminal_at.is_none() {
+                    self.state = state;
+                    self.terminal_at = Some(now);
+                    self.transport = None;
+                }
+            }
+        }
+    };
+}
+terminal_transfer_state!(FileUploadTicket, FileUploadState);
+terminal_transfer_state!(FileDownloadTicket, FileDownloadState);
+terminal_transfer_state!(DenoModuleUploadTicket, DenoModuleUploadState);
+
+fn purge_terminal_tickets<T>(
+    tickets: &mut HashMap<String, T>,
+    now: DateTime<Utc>,
+    terminal_at: impl Fn(&T) -> Option<DateTime<Utc>>,
+) {
+    let cutoff = now - chrono::Duration::seconds(TERMINAL_TRANSFER_GRACE_SECONDS);
+    tickets.retain(|_, ticket| terminal_at(ticket).is_none_or(|at| at > cutoff));
+    let mut terminal = tickets
+        .iter()
+        .filter_map(|(id, ticket)| terminal_at(ticket).map(|at| (at, id.clone())))
+        .collect::<Vec<_>>();
+    let excess = terminal.len().saturating_sub(MAX_TERMINAL_TRANSFER_TICKETS);
+    if excess > 0 {
+        terminal.select_nth_unstable(excess);
+        for (_, id) in terminal.into_iter().take(excess) {
+            tickets.remove(&id);
+        }
+    }
 }
 
 impl FileTransferAudience {
@@ -570,6 +638,8 @@ pub struct DenoModuleUploadTicket {
     pub token_hash: String,
     pub expires_at: DateTime<Utc>,
     pub state: DenoModuleUploadState,
+    terminal_at: Option<DateTime<Utc>>,
+    transport: Option<Arc<TcpStream>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1679,6 +1749,17 @@ fn runtime_access_denied() -> PedelecError {
 /// dispatch. `thread_id` remains populated for Agent executions for existing
 /// diagnostics; Workspace executions use an empty value because no Thread
 /// owns them.
+/// In-process proof that an admitted run still belongs to a live session.
+#[derive(Debug, Clone)]
+pub struct DenoSessionLifetime(Weak<()>);
+
+impl PartialEq for DenoSessionLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for DenoSessionLifetime {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DenoExecutionIntent {
@@ -1687,6 +1768,8 @@ pub struct DenoExecutionIntent {
     /// In-process capability: never accepted from a serialized CLI/IPC intent.
     #[serde(skip)]
     pub runtime_authorization: Option<RuntimeAuthorization>,
+    #[serde(skip)]
+    pub session_lifetime: Option<DenoSessionLifetime>,
     pub thread_id: String,
     pub owner: DenoExecutionOwner,
     pub workspace_path: PathBuf,
@@ -1702,6 +1785,14 @@ pub struct DenoExecutionIntent {
     /// keep the existing `None` behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_map_path: Option<PathBuf>,
+}
+
+impl DenoExecutionIntent {
+    pub fn session_ended(&self) -> bool {
+        self.session_lifetime
+            .as_ref()
+            .is_some_and(|lifetime| lifetime.0.strong_count() == 0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1854,7 +1945,7 @@ pub struct SessionUsage {
 
 #[derive(Debug)]
 pub struct ThreadSubscription {
-    pub events: mpsc::Receiver<ThreadEvent>,
+    pub events: ThreadEventReceiver,
     pub snapshot: ThreadSnapshot,
 }
 
@@ -2618,6 +2709,7 @@ impl CoreRuntime {
             intent: DenoExecutionIntent {
                 runtime_full_access: input.runtime_full_access,
                 runtime_authorization,
+                session_lifetime: None,
                 thread_id: String::new(),
                 owner: DenoExecutionOwner::Workspace {
                     workspace_id: input.workspace_id,
@@ -3009,6 +3101,8 @@ impl CoreRuntime {
                 token_hash: format!("{:x}", Sha256::digest(token.as_bytes())),
                 expires_at,
                 state: DenoModuleUploadState::Pending,
+                terminal_at: None,
+                transport: None,
             },
         );
         Ok(CreateDenoModuleUploadOutput {
@@ -3099,6 +3193,12 @@ impl CoreRuntime {
             )
         })?;
         let thread = self.thread_manager.thread(&input.thread_id)?.clone();
+        if matches!(thread.status, ThreadStatus::Stopping | ThreadStatus::Ended) {
+            return Err(PedelecError::new(
+                error_codes::THREAD_ENDED,
+                "thread has ended",
+            ));
+        }
         let workspace_path = self
             .thread_workspace(&input.thread_id)?
             .canonical_path
@@ -3186,6 +3286,8 @@ impl CoreRuntime {
                 token_hash: format!("{:x}", Sha256::digest(token.as_bytes())),
                 expires_at,
                 state: DenoModuleUploadState::Pending,
+                terminal_at: None,
+                transport: None,
             },
         );
 
@@ -3201,15 +3303,21 @@ impl CoreRuntime {
         let now = Utc::now();
         for ticket in self.deno_module_upload_tickets.values_mut() {
             if ticket.state == DenoModuleUploadState::Pending && ticket.expires_at <= now {
-                ticket.state = DenoModuleUploadState::Expired;
+                ticket.finish_at(DenoModuleUploadState::Expired, now);
             }
         }
+        purge_terminal_tickets(&mut self.deno_module_upload_tickets, now, |ticket| {
+            ticket.terminal_at
+        });
     }
 
     pub fn mark_deno_module_upload_failed(&mut self, upload_id: &str) {
         let Some(ticket) = self.deno_module_upload_tickets.get(upload_id).cloned() else {
             return;
         };
+        if ticket.state != DenoModuleUploadState::Uploading {
+            return;
+        }
         if let DenoModuleUploadOwner::Workspace {
             workspace_id,
             sdk_origin,
@@ -3230,20 +3338,22 @@ impl CoreRuntime {
                 let _ = remove_workspace_deno_module_package(&roots, &ticket.module_name);
             }
             if let Some(ticket) = self.deno_module_upload_tickets.get_mut(upload_id) {
-                ticket.state = DenoModuleUploadState::Failed;
+                ticket.finish_at(DenoModuleUploadState::Failed, Utc::now());
             }
+            self.expire_deno_module_uploads();
             return;
         }
         let thread_id = ticket.thread_id.clone();
         let module_name = ticket.module_name.clone();
         if let Some(ticket) = self.deno_module_upload_tickets.get_mut(upload_id) {
-            ticket.state = DenoModuleUploadState::Failed;
+            ticket.finish_at(DenoModuleUploadState::Failed, Utc::now());
         }
         if let Some(modules) = self.deno_modules.get_mut(&thread_id) {
             if let Some(module) = modules.iter_mut().find(|module| module.name == module_name) {
                 module.state = DenoModuleSetupState::Failed;
             }
         }
+        self.expire_deno_module_uploads();
     }
 
     /// Validates and atomically commits one uploaded envelope.  The transfer
@@ -3411,8 +3521,9 @@ impl CoreRuntime {
                     })?;
                 module.state = DenoModuleSetupState::Ready;
                 if let Some(upload_ticket) = self.deno_module_upload_tickets.get_mut(upload_id) {
-                    upload_ticket.state = DenoModuleUploadState::Completed;
+                    upload_ticket.finish_at(DenoModuleUploadState::Completed, Utc::now());
                 }
+                self.expire_deno_module_uploads();
                 Ok(DenoModuleUploadCompletion {
                     module_name: ticket.module_name,
                     ready: true,
@@ -3553,8 +3664,9 @@ impl CoreRuntime {
                     .modules
                     .insert(ticket.module_name.clone(), DenoModuleSetupState::Ready);
                 if let Some(ticket_state) = self.deno_module_upload_tickets.get_mut(upload_id) {
-                    ticket_state.state = DenoModuleUploadState::Completed;
+                    ticket_state.finish_at(DenoModuleUploadState::Completed, Utc::now());
                 }
+                self.expire_deno_module_uploads();
                 Ok(DenoModuleUploadCompletion {
                     module_name: ticket.module_name,
                     ready: true,
@@ -3912,9 +4024,12 @@ impl CoreRuntime {
         let now = Utc::now();
         for ticket in self.file_upload_tickets.values_mut() {
             if ticket.state == FileUploadState::Pending && ticket.expires_at <= now {
-                ticket.state = FileUploadState::Expired;
+                ticket.finish_at(FileUploadState::Expired, now);
             }
         }
+        purge_terminal_tickets(&mut self.file_upload_tickets, now, |ticket| {
+            ticket.terminal_at
+        });
     }
 
     pub fn expire_asset_uploads(&mut self) {
@@ -3929,7 +4044,7 @@ impl CoreRuntime {
                     FileUploadState::Pending | FileUploadState::Uploading
                 )
             {
-                ticket.state = FileUploadState::Failed;
+                ticket.cancel();
             }
         }
     }
@@ -3964,7 +4079,8 @@ impl CoreRuntime {
                 && ticket.commit_root == commit_root
                 && ticket.relative_path == relative_path
             {
-                ticket.state = FileUploadState::Completed;
+                ticket.finish(FileUploadState::Completed);
+                self.expire_file_uploads();
                 return Ok(());
             }
         }
@@ -4034,9 +4150,12 @@ impl CoreRuntime {
         let now = Utc::now();
         for ticket in self.file_download_tickets.values_mut() {
             if ticket.state == FileDownloadState::Pending && ticket.expires_at <= now {
-                ticket.state = FileDownloadState::Expired;
+                ticket.finish_at(FileDownloadState::Expired, now);
             }
         }
+        purge_terminal_tickets(&mut self.file_download_tickets, now, |ticket| {
+            ticket.terminal_at
+        });
     }
 
     pub fn expire_asset_downloads(&mut self) {
@@ -4051,9 +4170,27 @@ impl CoreRuntime {
                     FileDownloadState::Pending | FileDownloadState::Downloading
                 )
             {
-                ticket.state = FileDownloadState::Failed;
+                ticket.cancel();
             }
         }
+    }
+
+    fn invalidate_session_transfers(&mut self, thread_id: &str) {
+        self.invalidate_asset_uploads_for_thread(thread_id);
+        self.invalidate_asset_downloads_for_thread(thread_id);
+        for ticket in self.deno_module_upload_tickets.values_mut() {
+            if matches!(&ticket.owner, DenoModuleUploadOwner::Thread { thread_id: owner } if owner == thread_id)
+                && matches!(
+                    ticket.state,
+                    DenoModuleUploadState::Pending | DenoModuleUploadState::Uploading
+                )
+            {
+                ticket.cancel();
+            }
+        }
+        self.expire_file_uploads();
+        self.expire_file_downloads();
+        self.expire_deno_module_uploads();
     }
 
     fn allocate_upload_id(&self) -> String {
@@ -4122,6 +4259,8 @@ impl CoreRuntime {
                 token_hash,
                 expires_at,
                 state: FileUploadState::Pending,
+                terminal_at: None,
+                transport: None,
             },
         );
         Ok(CreateAssetUploadOutput {
@@ -4163,6 +4302,8 @@ impl CoreRuntime {
                 token_hash,
                 expires_at,
                 state: FileDownloadState::Pending,
+                terminal_at: None,
+                transport: None,
             },
         );
         Ok(CreateAssetDownloadOutput {
@@ -4548,27 +4689,8 @@ impl CoreRuntime {
             })
             .collect::<Vec<_>>();
 
-        self.pending_provider_operations.remove(&input.thread_id);
-        self.last_completed_operations.remove(&input.thread_id);
-        self.clear_active_provider_turn(&input.thread_id);
-        self.tool_request_broker.clear_thread(&input.thread_id);
-        self.tool_registry.remove(&input.thread_id);
-        self.provider_usage.remove(&input.thread_id);
-        self.session_usage.remove(&input.thread_id);
-        self.session_usage_turn_baselines
-            .retain(|(thread_id, _), _| thread_id != &input.thread_id);
-        self.session_usage_operations
-            .retain(|(thread_id, _)| thread_id != &input.thread_id);
-        self.debug_reactivating_threads.remove(&input.thread_id);
-        self.file_upload_tickets
-            .retain(|_, ticket| ticket.owner.thread_id() != Some(input.thread_id.as_str()));
-        self.file_download_tickets
-            .retain(|_, ticket| ticket.owner.thread_id() != Some(input.thread_id.as_str()));
-        self.deno_module_upload_tickets
-            .retain(|_, ticket| ticket.thread_id != input.thread_id);
-        self.deno_modules.remove(&input.thread_id);
-        self.event_bus.remove_thread(&input.thread_id);
-        self.thread_manager.remove_thread(&input.thread_id);
+        self.invalidate_session_transfers(&input.thread_id);
+        self.remove_session_records(&input.thread_id);
 
         for path in module_temp_paths {
             let _ = fs::remove_file(path);
@@ -4845,11 +4967,19 @@ impl CoreRuntime {
         if result.is_err() {
             self.tool_registry.remove(&thread_id);
             self.debug_reactivating_threads.remove(&thread_id);
+        } else {
+            self.thread_manager
+                .deno_lifetimes
+                .insert(thread_id.clone(), Arc::new(()));
+            self.thread_manager
+                .ended_sessions
+                .retain(|id| id != &thread_id);
         }
         result
     }
 
     fn validate_normal_send_text_status(&self, thread_id: &str) -> Result<(), PedelecError> {
+        self.ensure_provider_admission_open(thread_id)?;
         self.ensure_deno_module_setup_ready(thread_id)?;
         let thread = self.thread_manager.thread(thread_id)?;
         match thread.status {
@@ -4880,6 +5010,7 @@ impl CoreRuntime {
     }
 
     fn validate_debug_send_text_status(&self, thread_id: &str) -> Result<bool, PedelecError> {
+        self.ensure_provider_admission_open(thread_id)?;
         self.ensure_deno_module_setup_ready(thread_id)?;
         let thread = self.thread_manager.thread(thread_id)?;
         match thread.status {
@@ -5061,6 +5192,7 @@ impl CoreRuntime {
         &mut self,
         input: PrepareThreadInput,
     ) -> Result<PrepareExecutionStart, PedelecError> {
+        self.ensure_provider_admission_open(&input.thread_id)?;
         self.ensure_deno_module_setup_ready(&input.thread_id)?;
         {
             let thread = self.thread_manager.thread(&input.thread_id)?;
@@ -5948,7 +6080,13 @@ impl CoreRuntime {
         if status == ThreadStatus::Stopping {
             self.tool_request_broker
                 .clear_thread_with_error(thread_id, error.clone());
-            let _ = self.finish_end_thread(thread_id);
+            if self.thread_manager.dispatching_ends.contains(thread_id) {
+                if self.pending_provider_operations.contains_key(thread_id) {
+                    let _ = self.finish_persistent_operation(thread_id, false, Some(error.clone()));
+                }
+            } else {
+                let _ = self.finish_end_thread(thread_id);
+            }
             return;
         }
         if self
@@ -5963,6 +6101,7 @@ impl CoreRuntime {
         if self.pending_provider_operations.contains_key(thread_id) {
             let _ = self.finish_persistent_operation(thread_id, false, Some(error.clone()));
         } else {
+            self.clear_active_provider_turn(thread_id);
             self.tool_request_broker
                 .clear_thread_with_error(thread_id, error.clone());
             if let Ok(thread) = self.thread_manager.thread_mut(thread_id) {
@@ -5999,7 +6138,9 @@ impl CoreRuntime {
         thread_id: &str,
         total_tokens: u64,
     ) -> Result<bool, PedelecError> {
-        self.thread_manager.thread(thread_id)?;
+        if self.thread_manager.thread(thread_id)?.status == ThreadStatus::Ended {
+            return Ok(false);
+        }
         if self
             .session_total_tokens(thread_id)
             .is_some_and(|current| total_tokens <= current)
@@ -6021,12 +6162,11 @@ impl CoreRuntime {
         thread_id: &str,
         provider_turn_id: &str,
     ) -> Result<(), PedelecError> {
-        self.thread_manager.thread(thread_id)?;
+        self.validate_session_usage_turn(thread_id, provider_turn_id)?;
         let baseline = self.session_total_tokens(thread_id).unwrap_or(0);
-        self.session_usage_turn_baselines.insert(
-            (thread_id.to_string(), provider_turn_id.to_string()),
-            baseline,
-        );
+        self.session_usage_turn_baselines
+            .entry((thread_id.to_owned(), provider_turn_id.to_owned()))
+            .or_insert(baseline);
         Ok(())
     }
 
@@ -6038,16 +6178,30 @@ impl CoreRuntime {
         provider_turn_id: &str,
         turn_total_tokens: u64,
     ) -> Result<bool, PedelecError> {
-        self.thread_manager.thread(thread_id)?;
-        let key = (thread_id.to_string(), provider_turn_id.to_string());
-        let baseline = if let Some(baseline) = self.session_usage_turn_baselines.get(&key) {
-            *baseline
-        } else {
-            let baseline = self.session_total_tokens(thread_id).unwrap_or(0);
-            self.session_usage_turn_baselines.insert(key, baseline);
-            baseline
-        };
+        self.begin_session_usage_turn(thread_id, provider_turn_id)?;
+        let baseline =
+            self.session_usage_turn_baselines[&(thread_id.to_owned(), provider_turn_id.to_owned())];
         self.set_session_total_tokens(thread_id, baseline.saturating_add(turn_total_tokens))
+    }
+
+    fn validate_session_usage_turn(
+        &self,
+        thread_id: &str,
+        provider_turn_id: &str,
+    ) -> Result<(), PedelecError> {
+        self.validate_runtime_turn(thread_id, Some(provider_turn_id))?;
+        if self
+            .thread_manager
+            .provider_state(thread_id)
+            .and_then(|state| state.active_provider_turn_id.as_deref())
+            != Some(provider_turn_id)
+        {
+            return Err(runtime_protocol_error(
+                thread_id,
+                "usage does not match the active turn",
+            ));
+        }
+        Ok(())
     }
 
     /// Adds a per-operation usage contribution at most once.
@@ -6061,12 +6215,45 @@ impl CoreRuntime {
         total_tokens: u64,
     ) -> Result<bool, PedelecError> {
         self.thread_manager.thread(thread_id)?;
+        if !self
+            .pending_provider_operations
+            .get(thread_id)
+            .is_some_and(|operation| operation.operation_id == operation_id)
+        {
+            return Ok(false);
+        }
         let key = (thread_id.to_string(), operation_id.to_string());
         if !self.session_usage_operations.insert(key) {
             return Ok(false);
         }
         let current = self.session_total_tokens(thread_id).unwrap_or(0);
         self.set_session_total_tokens(thread_id, current.saturating_add(total_tokens))
+    }
+
+    /// Applies a terminal provider contribution only to the turn that
+    /// reported it. A stale prompt response must not charge the next turn.
+    pub fn add_session_turn_token_delta(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        total_tokens: u64,
+    ) -> Result<bool, PedelecError> {
+        let active = self.thread_manager.thread(thread_id)?;
+        if !matches!(
+            active.status,
+            ThreadStatus::Running | ThreadStatus::WaitingToolResult | ThreadStatus::Stopping
+        ) || self
+            .thread_manager
+            .provider_state(thread_id)
+            .and_then(|state| state.active_provider_turn_id.as_deref())
+            != Some(turn_id)
+        {
+            return Ok(false);
+        }
+        let Some(operation_id) = self.active_operation_id(thread_id) else {
+            return Ok(false);
+        };
+        self.add_session_token_delta_once(thread_id, &operation_id, total_tokens)
     }
 
     /// Returns the Core operation currently associated with a thread.
@@ -6184,8 +6371,50 @@ impl CoreRuntime {
     }
 
     fn clear_active_provider_turn(&mut self, thread_id: &str) {
+        self.session_usage_turn_baselines
+            .retain(|(id, _), _| id != thread_id);
+        self.session_usage_operations
+            .retain(|(id, _)| id != thread_id);
         if let Some(provider_state) = self.thread_manager.provider_state_mut(thread_id) {
             provider_state.active_provider_turn_id = None;
+        }
+    }
+
+    fn remove_session_records(&mut self, thread_id: &str) {
+        self.pending_provider_operations.remove(thread_id);
+        self.last_completed_operations.remove(thread_id);
+        self.clear_active_provider_turn(thread_id);
+        self.tool_request_broker.clear_thread(thread_id);
+        self.tool_registry.remove(thread_id);
+        self.provider_usage.remove(thread_id);
+        self.session_usage.remove(thread_id);
+        self.debug_reactivating_threads.remove(thread_id);
+        self.file_upload_tickets
+            .retain(|_, ticket| ticket.owner.thread_id() != Some(thread_id));
+        self.file_download_tickets
+            .retain(|_, ticket| ticket.owner.thread_id() != Some(thread_id));
+        self.deno_module_upload_tickets
+            .retain(|_, ticket| ticket.thread_id != thread_id);
+        self.deno_modules.remove(thread_id);
+        self.event_bus.remove_thread(thread_id);
+        self.thread_manager.remove_thread(thread_id);
+    }
+
+    fn evict_ended_session(&mut self, thread_id: &str) -> bool {
+        if self.thread_status(thread_id) != Some(ThreadStatus::Ended) {
+            return false;
+        }
+        self.remove_session_records(thread_id);
+        true
+    }
+
+    fn retain_ended_session(&mut self, thread_id: &str) {
+        self.thread_manager
+            .ended_sessions
+            .push_back(thread_id.to_owned());
+        if self.thread_manager.ended_sessions.len() > MAX_ENDED_SESSIONS {
+            let oldest = self.thread_manager.ended_sessions.pop_front().unwrap();
+            self.evict_ended_session(&oldest);
         }
     }
 
@@ -6193,6 +6422,8 @@ impl CoreRuntime {
         if !self.debug_reactivating_threads.remove(thread_id) {
             return false;
         }
+        self.invalidate_session_transfers(thread_id);
+        self.thread_manager.deno_lifetimes.remove(thread_id);
         self.pending_provider_operations.remove(thread_id);
         self.clear_active_provider_turn(thread_id);
         self.tool_request_broker.clear_thread(thread_id);
@@ -6204,7 +6435,59 @@ impl CoreRuntime {
         }
         self.event_bus
             .emit_status_changed(thread_id, ThreadStatus::Ended);
+        self.retain_ended_session(thread_id);
         true
+    }
+
+    fn ensure_provider_admission_open(&self, thread_id: &str) -> Result<(), PedelecError> {
+        if self.thread_manager.dispatching_ends.contains(thread_id) {
+            return Err(PedelecError::with_details(
+                error_codes::THREAD_BUSY,
+                "thread is stopping",
+                serde_json::json!({ "threadId": thread_id }),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The IPC admission lock serializes provider setup with teardown for
+    /// one session. It must be acquired outside the Core lock.
+    pub fn provider_admission_lock(
+        &mut self,
+        thread_id: &str,
+    ) -> Result<Arc<Mutex<()>>, PedelecError> {
+        self.thread_manager.thread(thread_id)?;
+        self.ensure_provider_admission_open(thread_id)?;
+        let slot = self
+            .thread_manager
+            .admission_locks
+            .entry(thread_id.to_owned())
+            .or_default();
+        let lock = slot.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(()));
+            *slot = Arc::downgrade(&lock);
+            lock
+        });
+        Ok(lock)
+    }
+
+    /// Reserve the end before waiting for any in-flight provider admission.
+    pub fn reserve_end_dispatch(
+        &mut self,
+        thread_id: &str,
+    ) -> Result<Option<Arc<Mutex<()>>>, PedelecError> {
+        if matches!(
+            self.thread_manager.thread(thread_id)?.status,
+            ThreadStatus::Stopping | ThreadStatus::Ended
+        ) || self.thread_manager.dispatching_ends.contains(thread_id)
+        {
+            return Ok(None);
+        }
+        let lock = self.provider_admission_lock(thread_id)?;
+        self.thread_manager
+            .dispatching_ends
+            .insert(thread_id.to_owned());
+        Ok(Some(lock))
     }
 
     /// Begins thread termination and returns the persistent-runtime end
@@ -6213,9 +6496,11 @@ impl CoreRuntime {
         &mut self,
         input: EndThreadInput,
     ) -> Result<EndThreadStart, PedelecError> {
-        self.invalidate_asset_uploads_for_thread(&input.thread_id);
-        self.invalidate_asset_downloads_for_thread(&input.thread_id);
         let thread = self.thread_manager.thread(&input.thread_id)?.clone();
+        if thread.status != ThreadStatus::Ended {
+            self.thread_manager.deno_lifetimes.remove(&input.thread_id);
+            self.invalidate_session_transfers(&input.thread_id);
+        }
         {
             let thread = self.thread_manager.thread_mut(&input.thread_id)?;
             if thread.status != ThreadStatus::Ended {
@@ -6250,10 +6535,11 @@ impl CoreRuntime {
     /// has completed. It is safe to call this after an end dispatch failure so
     /// a thread cannot remain indefinitely in `Stopping`.
     pub fn finish_end_thread(&mut self, thread_id: &str) -> Result<(), PedelecError> {
-        if self.thread_manager.thread(thread_id)?.status == ThreadStatus::Ended {
-            self.debug_reactivating_threads.remove(thread_id);
+        self.thread_manager.dispatching_ends.remove(thread_id);
+        if self.thread_manager.thread(thread_id)?.status != ThreadStatus::Stopping {
             return Ok(());
         }
+        self.thread_manager.deno_lifetimes.remove(thread_id);
         self.debug_reactivating_threads.remove(thread_id);
         if let Some(operation) = self.pending_provider_operations.remove(thread_id) {
             let operation_id = operation.operation_id.clone();
@@ -6297,6 +6583,7 @@ impl CoreRuntime {
             .emit_status_changed(thread_id, ThreadStatus::Ended);
         self.event_bus.emit_ended(thread_id);
         self.event_bus.unregister_thread_log(thread_id);
+        self.retain_ended_session(thread_id);
         Ok(())
     }
 
@@ -6309,9 +6596,10 @@ impl CoreRuntime {
         &mut self,
         input: ResumeThreadInput,
     ) -> Result<ResumeThreadOutput, PedelecError> {
+        let status = self.thread_manager.thread(&input.thread_id)?.status.clone();
         self.ensure_runtime_full_access_active(&input.thread_id)?;
         self.ensure_deno_module_setup_ready(&input.thread_id)?;
-        let status = self.thread_manager.thread(&input.thread_id)?.status.clone();
+        self.ensure_provider_admission_open(&input.thread_id)?;
         match status {
             ThreadStatus::Idle => {
                 // Even a same-handle resume must re-resolve the Core
@@ -6360,7 +6648,13 @@ impl CoreRuntime {
         self.event_bus
             .register_thread_log(&input.thread_id, event_log_path);
         self.debug_reactivating_threads.remove(&input.thread_id);
+        self.thread_manager
+            .ended_sessions
+            .retain(|id| id != &input.thread_id);
 
+        self.thread_manager
+            .deno_lifetimes
+            .insert(input.thread_id.clone(), Arc::new(()));
         let thread = self.thread_manager.thread_mut(&input.thread_id)?;
         thread.status = ThreadStatus::Idle;
         thread.updated_at = Utc::now();
@@ -6504,6 +6798,11 @@ impl CoreRuntime {
         Ok(DenoExecutionIntent {
             runtime_full_access: thread.runtime_full_access,
             runtime_authorization: thread.runtime_authorization.clone(),
+            session_lifetime: self
+                .thread_manager
+                .deno_lifetimes
+                .get(&input.thread_id)
+                .map(|lifetime| DenoSessionLifetime(Arc::downgrade(lifetime))),
             thread_id: input.thread_id.clone(),
             owner: DenoExecutionOwner::Thread {
                 thread_id: input.thread_id,
@@ -6743,7 +7042,7 @@ impl CoreRuntime {
     pub fn subscribe_thread(
         &mut self,
         input: SubscribeThreadInput,
-    ) -> Result<mpsc::Receiver<ThreadEvent>, PedelecError> {
+    ) -> Result<ThreadEventReceiver, PedelecError> {
         Ok(self.subscribe_thread_with_snapshot(input)?.events)
     }
 
@@ -6791,7 +7090,7 @@ impl CoreRuntime {
         })
     }
 
-    pub fn subscribe_all_threads(&mut self) -> mpsc::Receiver<ThreadEvent> {
+    pub fn subscribe_all_threads(&mut self) -> ThreadEventReceiver {
         self.event_bus.subscribe_all()
     }
 
@@ -6983,7 +7282,7 @@ pub type SharedCoreRuntime = Arc<Mutex<CoreRuntime>>;
 #[derive(Debug)]
 pub struct ProviderRuntimeDiagnosticBus {
     history: VecDeque<ProviderRuntimeDiagnostic>,
-    subscribers: Vec<mpsc::Sender<ProviderRuntimeDiagnostic>>,
+    subscribers: Vec<mpsc::SyncSender<ProviderRuntimeDiagnostic>>,
     max_entries: usize,
 }
 
@@ -6999,7 +7298,7 @@ impl Default for ProviderRuntimeDiagnosticBus {
 
 impl ProviderRuntimeDiagnosticBus {
     fn subscribe(&mut self) -> mpsc::Receiver<ProviderRuntimeDiagnostic> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(512);
         self.subscribers.push(tx);
         rx
     }
@@ -7009,8 +7308,12 @@ impl ProviderRuntimeDiagnosticBus {
         while self.history.len() > self.max_entries {
             self.history.pop_front();
         }
-        self.subscribers
-            .retain(|subscriber| subscriber.send(diagnostic.clone()).is_ok());
+        self.subscribers.retain(|subscriber| {
+            !matches!(
+                subscriber.try_send(diagnostic.clone()),
+                Err(mpsc::TrySendError::Disconnected(_))
+            )
+        });
     }
 
     fn history(&self) -> Vec<ProviderRuntimeDiagnostic> {
@@ -7023,27 +7326,37 @@ impl ProviderRuntimeDiagnosticBus {
 /// is the durable source of truth.
 #[derive(Debug, Default)]
 pub struct ProviderProtocolTrafficBus {
-    subscribers: Vec<mpsc::Sender<ProviderProtocolTraffic>>,
+    subscribers: Vec<mpsc::SyncSender<ProviderProtocolTraffic>>,
 }
 
 impl ProviderProtocolTrafficBus {
     fn subscribe(&mut self) -> mpsc::Receiver<ProviderProtocolTraffic> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(512);
         self.subscribers.push(tx);
         rx
     }
 
     fn emit(&mut self, traffic: ProviderProtocolTraffic) {
-        self.subscribers
-            .retain(|subscriber| subscriber.send(traffic.clone()).is_ok());
+        self.subscribers.retain(|subscriber| {
+            !matches!(
+                subscriber.try_send(traffic.clone()),
+                Err(mpsc::TrySendError::Disconnected(_))
+            )
+        });
     }
 }
+
+const MAX_ENDED_SESSIONS: usize = 50;
 
 #[derive(Debug, Default)]
 pub struct ThreadManager {
     threads: HashMap<String, ThreadState>,
     provider_sessions: HashMap<String, ProviderSessionState>,
     next_thread_number: u64,
+    ended_sessions: VecDeque<String>,
+    dispatching_ends: HashSet<String>,
+    admission_locks: HashMap<String, Weak<Mutex<()>>>,
+    deno_lifetimes: HashMap<String, Arc<()>>,
 }
 
 impl ThreadManager {
@@ -7081,6 +7394,11 @@ impl ThreadManager {
 
     pub fn insert_thread(&mut self, state: ThreadState, provider_session: ProviderSessionState) {
         let thread_id = state.thread_id.clone();
+        if state.status != ThreadStatus::Ended {
+            self.deno_lifetimes.insert(thread_id.clone(), Arc::new(()));
+        } else {
+            self.deno_lifetimes.remove(&thread_id);
+        }
         self.threads.insert(thread_id.clone(), state);
         self.provider_sessions.insert(thread_id, provider_session);
     }
@@ -7090,6 +7408,10 @@ impl ThreadManager {
         thread_id: &str,
     ) -> Option<(ThreadState, ProviderSessionState)> {
         let state = self.threads.remove(thread_id)?;
+        self.ended_sessions.retain(|id| id != thread_id);
+        self.dispatching_ends.remove(thread_id);
+        self.admission_locks.remove(thread_id);
+        self.deno_lifetimes.remove(thread_id);
         let provider_session =
             self.provider_sessions
                 .remove(thread_id)
@@ -10179,11 +10501,47 @@ fn remaining_timeout(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+type ThreadEventSubscribers = Mutex<HashMap<Uuid, mpsc::Sender<ThreadEvent>>>;
+
+#[derive(Debug)]
+pub struct ThreadEventReceiver {
+    events: mpsc::Receiver<ThreadEvent>,
+    subscribers: Weak<ThreadEventSubscribers>,
+    id: Uuid,
+}
+
+impl std::ops::Deref for ThreadEventReceiver {
+    type Target = mpsc::Receiver<ThreadEvent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+impl Drop for ThreadEventReceiver {
+    fn drop(&mut self) {
+        if let Some(subscribers) = self.subscribers.upgrade() {
+            subscribers.lock().unwrap().remove(&self.id);
+        }
+    }
+}
+
+fn subscribe_events(subscribers: &Arc<ThreadEventSubscribers>) -> ThreadEventReceiver {
+    let (sender, events) = mpsc::channel();
+    let id = Uuid::new_v4();
+    subscribers.lock().unwrap().insert(id, sender);
+    ThreadEventReceiver {
+        events,
+        subscribers: Arc::downgrade(subscribers),
+        id,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EventBus {
     next_seq_by_thread: HashMap<String, u64>,
-    subscribers_by_thread: HashMap<String, Vec<mpsc::Sender<ThreadEvent>>>,
-    all_thread_subscribers: Vec<mpsc::Sender<ThreadEvent>>,
+    subscribers_by_thread: HashMap<String, Arc<ThreadEventSubscribers>>,
+    all_thread_subscribers: Arc<ThreadEventSubscribers>,
     event_log_paths_by_thread: HashMap<String, PathBuf>,
 }
 
@@ -10207,19 +10565,16 @@ impl EventBus {
         self.event_log_paths_by_thread.get(thread_id).cloned()
     }
 
-    pub fn subscribe(&mut self, thread_id: &str) -> mpsc::Receiver<ThreadEvent> {
-        let (tx, rx) = mpsc::channel();
-        self.subscribers_by_thread
-            .entry(thread_id.to_string())
-            .or_default()
-            .push(tx);
-        rx
+    pub fn subscribe(&mut self, thread_id: &str) -> ThreadEventReceiver {
+        subscribe_events(
+            self.subscribers_by_thread
+                .entry(thread_id.to_owned())
+                .or_default(),
+        )
     }
 
-    pub fn subscribe_all(&mut self) -> mpsc::Receiver<ThreadEvent> {
-        let (tx, rx) = mpsc::channel();
-        self.all_thread_subscribers.push(tx);
-        rx
+    pub fn subscribe_all(&mut self) -> ThreadEventReceiver {
+        subscribe_events(&self.all_thread_subscribers)
     }
 
     pub fn latest_seq(&self, thread_id: &str) -> u64 {
@@ -10496,9 +10851,14 @@ impl EventBus {
     fn emit(&mut self, thread_id: &str, event: ThreadEvent) {
         self.write_event_log(thread_id, &event);
         self.all_thread_subscribers
-            .retain(|tx| tx.send(event.clone()).is_ok());
-        if let Some(subscribers) = self.subscribers_by_thread.get_mut(thread_id) {
-            subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+            .lock()
+            .unwrap()
+            .retain(|_, tx| tx.send(event.clone()).is_ok());
+        if let Some(subscribers) = self.subscribers_by_thread.get(thread_id) {
+            subscribers
+                .lock()
+                .unwrap()
+                .retain(|_, tx| tx.send(event.clone()).is_ok());
         }
     }
 
@@ -15476,6 +15836,40 @@ mod deno_tests {
             )))
         );
 
+        let thread_id = "thread-deno-runtime-integrity";
+        runtime
+            .end_thread(EndThreadInput {
+                thread_id: thread_id.into(),
+            })
+            .unwrap();
+        assert!(runtime
+            .thread_manager
+            .ended_sessions
+            .iter()
+            .any(|id| id == thread_id));
+        assert_eq!(
+            runtime
+                .resume_thread(ResumeThreadInput {
+                    thread_id: thread_id.into()
+                })
+                .unwrap()
+                .snapshot
+                .status,
+            ThreadStatus::Idle,
+        );
+        assert_eq!(
+            runtime
+                .validate_deno_module_runtime_snapshot(thread_id)
+                .unwrap(),
+            intent.import_map_path
+        );
+        runtime.thread_manager.thread_mut(thread_id).unwrap().status = ThreadStatus::Running;
+
+        runtime
+            .thread_manager
+            .provider_state_mut(thread_id)
+            .unwrap()
+            .active_provider_turn_id = Some("turn-deno-test".into());
         fs::remove_file(&import_map_path).unwrap();
         let error = runtime
             .prepare_deno_run_intent(file_input(
@@ -15491,10 +15885,10 @@ mod deno_tests {
         assert_eq!(error.code, error_codes::DENO_MODULE_SETUP_FAILED);
 
         runtime
-            .thread_manager
-            .thread_mut("thread-deno-runtime-integrity")
-            .unwrap()
-            .status = ThreadStatus::Ended;
+            .end_thread(EndThreadInput {
+                thread_id: thread_id.into(),
+            })
+            .unwrap();
         let error = runtime
             .resume_thread(ResumeThreadInput {
                 thread_id: "thread-deno-runtime-integrity".into(),

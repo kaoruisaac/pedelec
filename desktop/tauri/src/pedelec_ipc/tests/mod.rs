@@ -17,7 +17,7 @@ mod tests {
     use std::io::BufReader;
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -432,14 +432,15 @@ mod tests {
 
     #[test]
     fn subscription_forwarder_filters_events_at_or_below_snapshot_cutoff() {
-        let (event_tx, event_rx) = mpsc::channel();
+        let mut event_bus = pedelec_core::EventBus::default();
+        let event_rx = event_bus.subscribe("thread_cutoff");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let client = TcpStream::connect(address).unwrap();
         let (server, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(client);
 
-        spawn_thread_subscription_forwarder(
+        let worker = spawn_thread_subscription_forwarder(
             ThreadSubscription {
                 events: event_rx,
                 snapshot: ThreadSnapshot {
@@ -454,31 +455,23 @@ mod tests {
                     pending_tool_request: None,
                 },
             },
-            Arc::new(Mutex::new(server)),
+            Arc::new(Mutex::new(server.try_clone().unwrap())),
+            CoreIpcConnectionLifetime {
+                socket: server,
+                closed: Arc::new(AtomicBool::new(false)),
+            },
         );
         reader
             .get_mut()
-            .set_read_timeout(Some(Duration::from_millis(50)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
 
-        event_tx
-            .send(ThreadEvent::StatusChanged {
-                seq: 1,
-                thread_id: "thread_cutoff".into(),
-                operation_id: None,
-                status: ThreadStatus::Idle,
-            })
-            .unwrap();
-        assert!(read_bounded_json_line(&mut reader).is_err());
-
-        event_tx
-            .send(ThreadEvent::StatusChanged {
-                seq: 2,
-                thread_id: "thread_cutoff".into(),
-                operation_id: Some("operation-b".into()),
-                status: ThreadStatus::Running,
-            })
-            .unwrap();
+        event_bus.emit_status_changed("thread_cutoff", ThreadStatus::Idle);
+        event_bus.emit_status_changed_for_operation(
+            "thread_cutoff",
+            ThreadStatus::Running,
+            Some("operation-b"),
+        );
         let forwarded = read_bounded_json_line(&mut reader).unwrap();
         let forwarded: CoreIpcEventMessage = serde_json::from_slice(&forwarded).unwrap();
         assert!(matches!(
@@ -489,6 +482,12 @@ mod tests {
                 ..
             } if operation_id == "operation-b"
         ));
+        event_bus.remove_thread("thread_cutoff");
+        worker.join().unwrap();
+        assert_eq!(
+            read_bounded_json_line(&mut reader).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

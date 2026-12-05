@@ -1,7 +1,7 @@
 //! Loopback-only binary asset data plane.  The control plane only creates tickets.
 use pedelec_core::{
     error_codes, file_mime_type, require_authoritative_directory,
-    revalidate_workspace_regular_file, workspace_tmp_root, DenoModuleUploadState,
+    revalidate_workspace_regular_file, workspace_tmp_root, CoreRuntime, DenoModuleUploadState,
     FileDownloadState, FileUploadState, PedelecError, SharedCoreRuntime, WorkspaceFileFault,
     MAX_ASSET_UPLOAD_BYTES,
 };
@@ -161,7 +161,10 @@ fn handle(mut stream: TcpStream, runtime: SharedCoreRuntime) -> std::io::Result<
         if ticket.state != FileUploadState::Pending
             || format!("{:x}", Sha256::digest(token.as_bytes())) != ticket.token_hash
         {
-            ticket.state = FileUploadState::Failed;
+            if ticket.state == FileUploadState::Pending {
+                ticket.finish(FileUploadState::Failed);
+                core.expire_file_uploads();
+            }
             return respond_error(
                 &mut stream,
                 401,
@@ -170,13 +173,21 @@ fn handle(mut stream: TcpStream, runtime: SharedCoreRuntime) -> std::io::Result<
             );
         }
         if length.is_some_and(|n| n > ticket.expected_size_bytes || n > MAX_ASSET_UPLOAD_BYTES) {
-            ticket.state = FileUploadState::Failed;
+            if ticket.state == FileUploadState::Pending {
+                ticket.finish(FileUploadState::Failed);
+                core.expire_file_uploads();
+            }
             return respond_error(
                 &mut stream,
                 413,
                 audience.upload_size_mismatch(),
                 "upload size does not match ticket",
             );
+        }
+        if let Err(error) = ticket.bind_transport(&stream) {
+            ticket.finish(FileUploadState::Failed);
+            core.expire_file_uploads();
+            return Err(error);
         }
         ticket.state = FileUploadState::Uploading;
         (
@@ -234,7 +245,8 @@ fn handle(mut stream: TcpStream, runtime: SharedCoreRuntime) -> std::io::Result<
         let mut core = runtime.lock().unwrap();
         if let Some(ticket) = core.file_upload_tickets.get_mut(upload_id) {
             if ticket.state == FileUploadState::Uploading {
-                ticket.state = FileUploadState::Failed;
+                ticket.finish(FileUploadState::Failed);
+                core.expire_file_uploads();
             }
         }
     }
@@ -284,7 +296,10 @@ fn handle_deno_module_upload(
         if ticket.state != DenoModuleUploadState::Pending
             || format!("{:x}", Sha256::digest(token.as_bytes())) != ticket.token_hash
         {
-            ticket.state = DenoModuleUploadState::Failed;
+            if ticket.state == DenoModuleUploadState::Pending {
+                ticket.finish(DenoModuleUploadState::Failed);
+                core.expire_deno_module_uploads();
+            }
             return respond_error(
                 stream,
                 401,
@@ -295,13 +310,21 @@ fn handle_deno_module_upload(
         if length != Some(ticket.expected_size_bytes)
             || ticket.expected_size_bytes > MAX_ASSET_UPLOAD_BYTES
         {
-            ticket.state = DenoModuleUploadState::Failed;
+            if ticket.state == DenoModuleUploadState::Pending {
+                ticket.finish(DenoModuleUploadState::Failed);
+                core.expire_deno_module_uploads();
+            }
             return respond_error(
                 stream,
                 413,
                 error_codes::DENO_MODULE_UPLOAD_SIZE_MISMATCH,
                 "Deno Module upload size does not match its ticket",
             );
+        }
+        if let Err(error) = ticket.bind_transport(stream) {
+            ticket.finish(DenoModuleUploadState::Failed);
+            core.expire_deno_module_uploads();
+            return Err(error);
         }
         ticket.state = DenoModuleUploadState::Uploading;
         (
@@ -407,7 +430,10 @@ fn handle_download(
         if ticket.state != FileDownloadState::Pending
             || format!("{:x}", Sha256::digest(token.as_bytes())) != ticket.token_hash
         {
-            ticket.state = FileDownloadState::Failed;
+            if ticket.state == FileDownloadState::Pending {
+                ticket.finish(FileDownloadState::Failed);
+                core.expire_file_downloads();
+            }
             return respond_error(
                 stream,
                 401,
@@ -420,14 +446,21 @@ fn handle_download(
         let file = match resolved {
             Ok(file) if file.size_bytes == ticket.expected_size_bytes => file,
             Err(WorkspaceFileFault::Invalid) => {
-                ticket.state = FileDownloadState::Failed;
+                ticket.finish(FileDownloadState::Failed);
+                core.expire_file_downloads();
                 return respond_error(stream, 400, audience.path_invalid(), "file path is invalid");
             }
             _ => {
-                ticket.state = FileDownloadState::Failed;
+                ticket.finish(FileDownloadState::Failed);
+                core.expire_file_downloads();
                 return respond_error(stream, 404, audience.read_failed(), "file is unavailable");
             }
         };
+        if let Err(error) = ticket.bind_transport(stream) {
+            ticket.finish(FileDownloadState::Failed);
+            core.expire_file_downloads();
+            return Err(error);
+        }
         ticket.state = FileDownloadState::Downloading;
         let mime = file_mime_type(&file.canonical_target);
         (file.canonical_target, file.size_bytes, mime, audience)
@@ -437,14 +470,7 @@ fn handle_download(
     {
         Ok(body) => body,
         Err(_) => {
-            runtime
-                .lock()
-                .unwrap()
-                .file_download_tickets
-                .get_mut(download_id)
-                .map(|ticket| {
-                    ticket.state = FileDownloadState::Failed;
-                });
+            finish_download(&mut runtime.lock().unwrap(), download_id, false);
             return respond_error(
                 stream,
                 409,
@@ -453,23 +479,43 @@ fn handle_download(
             );
         }
     };
+    if !runtime
+        .lock()
+        .unwrap()
+        .file_download_tickets
+        .get(download_id)
+        .is_some_and(|ticket| ticket.state == FileDownloadState::Downloading)
+    {
+        return respond_error(
+            stream,
+            401,
+            audience.download_unauthorized(),
+            "download is no longer active",
+        );
+    }
     let write_result = (|| -> std::io::Result<()> {
         write!(stream, "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, PUT, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nContent-Type: {mime_type}\r\nContent-Length: {expected_length}\r\n\r\n")?;
         stream.write_all(&body)
     })();
-    runtime
-        .lock()
-        .unwrap()
-        .file_download_tickets
-        .get_mut(download_id)
-        .map(|ticket| {
-            ticket.state = if write_result.is_ok() {
+    finish_download(
+        &mut runtime.lock().unwrap(),
+        download_id,
+        write_result.is_ok(),
+    );
+    write_result
+}
+
+fn finish_download(core: &mut CoreRuntime, download_id: &str, success: bool) {
+    if let Some(ticket) = core.file_download_tickets.get_mut(download_id) {
+        if ticket.state == FileDownloadState::Downloading {
+            ticket.finish(if success {
                 FileDownloadState::Completed
             } else {
                 FileDownloadState::Failed
-            }
-        });
-    write_result
+            });
+        }
+    }
+    core.expire_file_downloads();
 }
 
 fn read_exact_body(reader: &mut impl Read, expected: u64) -> std::io::Result<Vec<u8>> {
@@ -557,6 +603,123 @@ mod tests {
     use std::net::Shutdown;
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
+
+    #[test]
+    fn session_end_cancels_stalled_http_uploads_and_removes_staging_files() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path();
+        initialize_workspace_runtime_tmp(workspace);
+        let runtime = Arc::new(Mutex::new(CoreRuntime::new()));
+        let thread_id = "thread-cancel-upload";
+        let mut core = runtime.lock().unwrap();
+        core.register_workspace_for_test("workspace", workspace, WorkspaceKind::Custom)
+            .unwrap();
+        core.thread_manager.insert_thread(
+            ThreadState {
+                runtime_full_access: false,
+                runtime_authorization: None,
+                thread_id: thread_id.into(),
+                workspace_id: "workspace".into(),
+                provider: ProviderCode::Codex,
+                effort_level: Some(EffortLevel::Default),
+                effort_args: vec![],
+                skills: vec![],
+                status: ThreadStatus::Idle,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                sdk_origin: None,
+            },
+            ProviderSessionState {
+                provider_session_id: None,
+                active_provider_turn_id: None,
+            },
+        );
+        core.deno_modules.insert(
+            thread_id.into(),
+            vec![DenoModuleState {
+                name: "test-module".into(),
+                description: "test".into(),
+                usage: "test".into(),
+                prefer_stdin_execution: false,
+                state: DenoModuleSetupState::Pending,
+            }],
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        core.set_asset_upload_port(listener.local_addr().unwrap().port());
+        let file = core
+            .create_asset_upload(CreateAssetUploadInput {
+                thread_id: thread_id.into(),
+                target_path: Some("/cancel.txt".into()),
+                filename: "cancel.txt".into(),
+                size_bytes: 8,
+                mime_type: "text/plain".into(),
+            })
+            .unwrap();
+        let module = core
+            .create_deno_module_upload(CreateDenoModuleUploadInput {
+                thread_id: thread_id.into(),
+                module_name: "test-module".into(),
+                expected_size_bytes: 8,
+            })
+            .unwrap();
+        drop(core);
+        let mut workers = Vec::new();
+        for (route, id, token) in [
+            ("uploads", &file.upload_id, &file.token),
+            ("deno-modules", &module.upload_id, &module.token),
+        ] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let (server, _) = listener.accept().unwrap();
+            server
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let runtime = Arc::clone(&runtime);
+            let worker = thread::spawn(move || handle(server, runtime));
+            write!(client, "PUT /{route}/{id} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 8\r\n\r\na").unwrap();
+            workers.push((client, worker));
+        }
+        let file_stage = asset_upload_temp_path(workspace, &file.upload_id);
+        let module_stage =
+            workspace_tmp_root(workspace).join(format!("{}.deno-module.upload", module.upload_id));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !file_stage.exists() || !module_stage.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "uploads never reached staging"
+            );
+            thread::yield_now();
+        }
+        runtime
+            .lock()
+            .unwrap()
+            .end_thread(pedelec_core::EndThreadInput {
+                thread_id: thread_id.into(),
+            })
+            .unwrap();
+        // Keep each client open until the HTTP worker has exited. Only the
+        // server-side shutdown can release a worker waiting for the body.
+        for (mut client, worker) in workers {
+            let mut response = Vec::new();
+            let _ = client.read_to_end(&mut response);
+            assert!(!response.starts_with(b"HTTP/1.1 201"));
+            let _ = worker.join().unwrap();
+        }
+        let core = runtime.lock().unwrap();
+        assert_eq!(
+            core.file_upload_tickets[&file.upload_id].state,
+            FileUploadState::Failed
+        );
+        assert_eq!(
+            core.deno_module_upload_tickets[&module.upload_id].state,
+            DenoModuleUploadState::Failed
+        );
+        assert!(!file_stage.exists());
+        assert!(!module_stage.exists());
+        assert!(!workspace_assets_root(workspace).join("cancel.txt").exists());
+    }
 
     #[test]
     fn upload_ticket_uses_private_asset_and_tmp_layout() {

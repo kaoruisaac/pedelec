@@ -157,6 +157,10 @@ impl PersistentRuntimeController {
         self.process.pid()
     }
 
+    pub(crate) fn claim_stopped_diagnostic(&self) -> bool {
+        self.process.claim_stopped_diagnostic()
+    }
+
     pub fn generation(&self) -> u64 {
         self.process.generation()
     }
@@ -218,6 +222,43 @@ impl PersistentRuntimeController {
     }
     pub fn register_protocol_log(&self, owner: &str, provider: &str, workspace: &Path) {
         self.peer.register_protocol_log(owner, provider, workspace);
+    }
+
+    pub(crate) fn register_session_protocol_log<'a>(
+        &'a self,
+        owner: &'a str,
+        provider: &str,
+        workspace: &Path,
+    ) -> SessionProtocolLog<'a> {
+        self.register_protocol_log(owner, provider, workspace);
+        SessionProtocolLog {
+            transport: self,
+            owner,
+            attached: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protocol_writer_count(&self) -> usize {
+        self.peer.protocol_writer_count()
+    }
+
+    pub(crate) fn release_protocol_log(&self, owner: &str) {
+        self.peer.release_protocol_log(owner);
+    }
+
+    pub(crate) fn set_scoped_protocol_owner_resolver(
+        &self,
+        resolver: Arc<
+            dyn Fn(
+                    &Value,
+                    &crate::protocol::ProtocolTrafficLogger,
+                ) -> Option<crate::protocol::ProtocolOwner>
+                + Send
+                + Sync,
+        >,
+    ) {
+        self.peer.set_scoped_protocol_owner_resolver(resolver);
     }
 
     pub fn set_protocol_owner_resolver(
@@ -451,6 +492,27 @@ fn forward_events(peer: RpcPeer, exit_rx: Receiver<ProcessExit>, events: Sender<
                 Err(mpsc::TryRecvError::Disconnected) => process_closed = true,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+    }
+}
+
+/// Release a session writer if attachment fails after registration.
+pub(crate) struct SessionProtocolLog<'a> {
+    transport: &'a PersistentRuntimeController,
+    owner: &'a str,
+    attached: bool,
+}
+
+impl SessionProtocolLog<'_> {
+    pub(crate) fn attached(mut self) {
+        self.attached = true;
+    }
+}
+
+impl Drop for SessionProtocolLog<'_> {
+    fn drop(&mut self) {
+        if !self.attached {
+            self.transport.release_protocol_log(self.owner);
         }
     }
 }

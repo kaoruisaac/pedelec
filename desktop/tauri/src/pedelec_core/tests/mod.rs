@@ -547,7 +547,7 @@ mod tests {
             serde_json::to_value(history.last().unwrap()).unwrap()["runtimeGeneration"],
             json!(519)
         );
-        assert_eq!(receiver.try_iter().count(), 520);
+        assert_eq!(receiver.try_iter().count(), 512);
     }
 
     #[test]
@@ -3650,9 +3650,24 @@ mod tests {
         add_tool_thread(
             &mut runtime,
             thread_id,
-            ThreadStatus::Idle,
+            ThreadStatus::Running,
             r#"{"tools": []}"#,
         );
+        runtime.pending_provider_operations.insert(
+            thread_id.into(),
+            PendingProviderOperation {
+                operation_id: "operation-1".into(),
+                kind: PendingProviderOperationKind::UserTurn,
+                started_at: chrono::Utc::now(),
+                local_turn_id: None,
+                stop_requested: false,
+            },
+        );
+        runtime
+            .thread_manager
+            .provider_state_mut(thread_id)
+            .unwrap()
+            .active_provider_turn_id = Some("turn-1".into());
         let events = runtime.event_bus.subscribe(thread_id);
 
         assert!(runtime
@@ -9006,8 +9021,12 @@ mod tests {
         let modules_root = workspace_deno_workspace_modules_root(&workspace_path, &scope_id);
         let outside_scope = temp.path().join("outside-scope");
         fs::create_dir_all(&outside_scope).unwrap();
-        fs::remove_dir_all(modules_root.join("@example")).unwrap();
-        symlink(&outside_scope, modules_root.join("@example")).unwrap();
+        fs::create_dir_all(&modules_root).unwrap();
+        let scoped_parent = modules_root.join("@example");
+        if scoped_parent.exists() {
+            fs::remove_dir_all(&scoped_parent).unwrap();
+        }
+        symlink(&outside_scope, &scoped_parent).unwrap();
 
         let (upload_id, temporary_path) = stage_workspace_deno_test_upload(
             &mut runtime,

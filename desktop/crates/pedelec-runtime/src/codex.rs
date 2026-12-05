@@ -360,6 +360,41 @@ struct SessionMappings {
     turn_changed: Arc<Condvar>,
 }
 
+struct SessionLock<'a> {
+    mappings: &'a Mutex<SessionMappings>,
+    thread_id: &'a str,
+    lock: Arc<Mutex<()>>,
+}
+
+impl<'a> SessionLock<'a> {
+    fn new(mappings: &'a Mutex<SessionMappings>, thread_id: &'a str) -> Self {
+        let lock = mappings
+            .lock()
+            .expect("Codex mappings mutex poisoned")
+            .lock_for(thread_id);
+        Self {
+            mappings,
+            thread_id,
+            lock,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().expect("Codex session lock poisoned")
+    }
+}
+
+impl Drop for SessionLock<'_> {
+    fn drop(&mut self) {
+        let mut mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
+        // The map and this lease are the only owners once all guards and
+        // waiters have left. New leases must acquire the same map mutex.
+        if Arc::strong_count(&self.lock) == 2 {
+            mappings.session_locks.remove(self.thread_id);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingTurn {
     provider_thread_id: String,
@@ -396,7 +431,8 @@ impl SessionMappings {
         let attachments = self.attachments();
         self.provider_to_pedelec.clear();
         self.pedelec_to_provider.clear();
-        self.session_locks.clear();
+        self.session_locks
+            .retain(|_, lock| Arc::strong_count(lock) > 1);
         self.pending_turns.clear();
         self.completed_local_turns.clear();
         self.completed_provider_turns.clear();
@@ -524,6 +560,8 @@ impl SessionMappings {
         if let Some(provider_thread_id) = self.pedelec_to_provider.remove(pedelec_thread_id) {
             self.provider_to_pedelec.remove(&provider_thread_id);
         }
+        self.pending_turns.remove(pedelec_thread_id);
+        self.turn_changed.notify_all();
     }
 
     fn remove_if_matches(&mut self, pedelec_thread_id: &str, provider_thread_id: &str) {
@@ -596,17 +634,33 @@ impl CodexAppServerController {
 
         let (events_tx, events_rx) = mpsc::channel();
         let mappings = Arc::new(Mutex::new(SessionMappings::default()));
-        transport.set_protocol_owner_resolver({
+        transport.set_scoped_protocol_owner_resolver({
             let mappings = Arc::clone(&mappings);
-            Arc::new(move |frame: &Value| {
+            Arc::new(move |frame, logger| {
                 let params = frame.get("params")?;
-                let provider_thread_id = notification_thread_id(params, params.get("turn"))?;
-                mappings
-                    .lock()
-                    .ok()?
-                    .provider_to_pedelec
-                    .get(&provider_thread_id)
-                    .cloned()
+                let turn = params.get("turn");
+                let provider_thread_id = notification_thread_id(params, turn)?;
+                let mappings = mappings.lock().ok()?;
+                let thread_id = mappings.provider_to_pedelec.get(&provider_thread_id)?;
+                let owner = logger.owner(thread_id.clone());
+                if frame.get("id").is_none() {
+                    let turn_id = non_empty_string(params.get("turnId"))
+                        .or_else(|| turn.and_then(|turn| non_empty_string(turn.get("id"))));
+                    if let Some(turn_id) = turn_id {
+                        let completed = mappings
+                            .completed_provider_turns
+                            .contains(&(provider_thread_id, turn_id.clone()));
+                        let different_turn = mappings
+                            .pending_turns
+                            .get(thread_id)
+                            .and_then(|pending| pending.provider_turn_id.as_deref())
+                            .is_some_and(|active| active != turn_id);
+                        if completed || different_turn {
+                            return Some(owner.without_writer());
+                        }
+                    }
+                }
+                Some(owner)
             })
         });
         let healthy = Arc::new(AtomicBool::new(true));
@@ -632,6 +686,10 @@ impl CodexAppServerController {
 
     pub fn process_id(&self) -> u32 {
         self.transport.process_id()
+    }
+
+    pub fn claim_stopped_diagnostic(&self) -> bool {
+        self.transport.claim_stopped_diagnostic()
     }
 
     pub fn generation(&self) -> u64 {
@@ -668,10 +726,17 @@ impl CodexAppServerController {
     }
 
     pub fn remove_session(&self, pedelec_thread_id: &str) {
+        let lock = SessionLock::new(&self.mappings, pedelec_thread_id);
+        let _guard = lock.lock();
+        self.remove_session_locked(pedelec_thread_id);
+    }
+
+    fn remove_session_locked(&self, pedelec_thread_id: &str) {
         self.mappings
             .lock()
             .expect("Codex mappings mutex poisoned")
             .remove_pedelec(pedelec_thread_id);
+        self.transport.release_protocol_log(pedelec_thread_id);
     }
 
     /// Ensure a Pedelec session is attached to this process generation.
@@ -684,17 +749,14 @@ impl CodexAppServerController {
         config: &CodexSessionConfig,
     ) -> Result<CodexSessionResult, CodexRuntimeError> {
         config.validate()?;
+        let lock = SessionLock::new(&self.mappings, pedelec_thread_id);
+        let _guard = lock.lock();
         if !self.is_healthy() {
             return Err(CodexRuntimeError::RuntimeDisconnected {
                 operation: "session".to_string(),
                 message: "Codex App Server runtime is not healthy".to_string(),
             });
         }
-        let lock = {
-            let mut mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
-            mappings.lock_for(pedelec_thread_id)
-        };
-        let _guard = lock.lock().expect("Codex session lock poisoned");
 
         if let Some(provider_thread_id) = provider_thread_id {
             let loaded = self
@@ -713,8 +775,9 @@ impl CodexAppServerController {
             }
         }
 
-        self.transport
-            .register_protocol_log(pedelec_thread_id, "codex", &config.cwd);
+        let log =
+            self.transport
+                .register_session_protocol_log(pedelec_thread_id, "codex", &config.cwd);
         let requested_provider_thread_id = provider_thread_id.map(str::to_string);
         let (operation, method, params) = match provider_thread_id {
             Some(provider_thread_id) => (
@@ -791,12 +854,18 @@ impl CodexAppServerController {
                 ),
             });
         }
-        if let Err(error) = self
-            .mappings
-            .lock()
-            .expect("Codex mappings mutex poisoned")
-            .register(pedelec_thread_id, &provider_thread_id)
-        {
+        let registered = {
+            let mut mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
+            if self.is_healthy() {
+                mappings.register(pedelec_thread_id, &provider_thread_id)
+            } else {
+                Err(CodexRuntimeError::RuntimeDisconnected {
+                    operation: operation.to_string(),
+                    message: "Codex App Server disconnected while attaching the session".into(),
+                })
+            }
+        };
+        if let Err(error) = registered {
             if let Some(provisional_provider_thread_id) = provisional_provider_thread_id.as_deref()
             {
                 self.mappings
@@ -807,6 +876,7 @@ impl CodexAppServerController {
             self.retire();
             return Err(error);
         }
+        log.attached();
         Ok(CodexSessionResult {
             provider_thread_id,
             resumed: operation == "thread/resume",
@@ -848,11 +918,8 @@ impl CodexAppServerController {
             });
         }
 
-        let lock = {
-            let mut mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
-            mappings.lock_for(pedelec_thread_id)
-        };
-        let _guard = lock.lock().expect("Codex session lock poisoned");
+        let lock = SessionLock::new(&self.mappings, pedelec_thread_id);
+        let _guard = lock.lock();
         {
             let mut mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
             mappings.register_pending_turn(pedelec_thread_id, provider_thread_id, local_turn_id)?;
@@ -898,6 +965,16 @@ impl CodexAppServerController {
         pedelec_thread_id: &str,
         active_turn_id: Option<&str>,
     ) -> Result<(), CodexRuntimeError> {
+        let lock = SessionLock::new(&self.mappings, pedelec_thread_id);
+        let _guard = lock.lock();
+        self.interrupt_turn_locked(pedelec_thread_id, active_turn_id)
+    }
+
+    fn interrupt_turn_locked(
+        &self,
+        pedelec_thread_id: &str,
+        active_turn_id: Option<&str>,
+    ) -> Result<(), CodexRuntimeError> {
         if !self.is_healthy() {
             return Err(CodexRuntimeError::RuntimeDisconnected {
                 operation: "turn/interrupt".to_string(),
@@ -905,11 +982,6 @@ impl CodexAppServerController {
             });
         }
 
-        let lock = {
-            let mut mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
-            mappings.lock_for(pedelec_thread_id)
-        };
-        let _guard = lock.lock().expect("Codex session lock poisoned");
         let (provider_thread_id, provider_turn_id) = {
             let mappings = self.mappings.lock().expect("Codex mappings mutex poisoned");
             let provider_thread_id = mappings
@@ -922,6 +994,14 @@ impl CodexAppServerController {
                         "Pedelec thread {pedelec_thread_id} is not attached to a Codex thread"
                     ),
                 })?;
+            if !mappings.pending_turns.contains_key(pedelec_thread_id)
+                && active_turn_id.is_some_and(|id| {
+                    mappings.completed_local_turns.contains(id)
+                        || mappings.completed_status(&provider_thread_id, id).is_some()
+                })
+            {
+                return Ok(());
+            }
             let pending = mappings
                 .pending_turns
                 .get(pedelec_thread_id)
@@ -1052,6 +1132,14 @@ impl CodexAppServerController {
     /// that do not prove the connection is dead are best-effort: the caller
     /// still needs to be able to finish the Pedelec thread locally.
     pub fn unsubscribe_session(&self, pedelec_thread_id: &str) -> Result<(), CodexRuntimeError> {
+        let lock = SessionLock::new(&self.mappings, pedelec_thread_id);
+        let _guard = lock.lock();
+        let result = self.unsubscribe_session_locked(pedelec_thread_id);
+        self.remove_session_locked(pedelec_thread_id);
+        result
+    }
+
+    fn unsubscribe_session_locked(&self, pedelec_thread_id: &str) -> Result<(), CodexRuntimeError> {
         if !self.is_healthy() {
             return Err(CodexRuntimeError::RuntimeDisconnected {
                 operation: "thread/unsubscribe".to_string(),
@@ -1088,7 +1176,6 @@ impl CodexAppServerController {
             }
             Err(error) => return Err(self.map_request_error("thread/unsubscribe", error)),
         }
-        self.remove_session(pedelec_thread_id);
         Ok(())
     }
 
@@ -1100,10 +1187,16 @@ impl CodexAppServerController {
         pedelec_thread_id: &str,
         active_turn_id: Option<&str>,
     ) -> Result<(), CodexRuntimeError> {
-        if active_turn_id.is_some() {
-            self.interrupt_turn(pedelec_thread_id, active_turn_id)?;
+        let lock = SessionLock::new(&self.mappings, pedelec_thread_id);
+        let _guard = lock.lock();
+        let result = if active_turn_id.is_some() {
+            self.interrupt_turn_locked(pedelec_thread_id, active_turn_id)
+        } else {
+            Ok(())
         }
-        self.unsubscribe_session(pedelec_thread_id)
+        .and_then(|_| self.unsubscribe_session_locked(pedelec_thread_id));
+        self.remove_session_locked(pedelec_thread_id);
+        result
     }
 
     fn wait_for_turn_completion(
@@ -2097,7 +2190,7 @@ mod tests {
                 (
                     "fake-codex.cmd",
                     r#"@echo off
- powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$counter=0; $turnCounter=0; while($null -ne ($line=[Console]::In.ReadLine())) { Add-Content -LiteralPath $env:FAKE_CODEX_LOG -Value $line; $request=$line | ConvertFrom-Json; if($null -eq $request.id) { if($request.method -eq 'initialized' -and $env:FAKE_CODEX_UNSUPPORTED_REQUEST -eq '1') { $serverRequest=@{id=999;method='workspace/unknown';params=@{sentinel='unsupported-server-request'}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($serverRequest); [Console]::Out.Flush() }; continue }; if($null -eq $request.method) { continue }; if($request.method -eq 'initialize') { $result=@{userAgent='fake-codex';codexHome='fake-home';platformFamily='windows';platformOs='windows'} } elseif($request.method -eq 'thread/start') { if($env:FAKE_CODEX_STDERR -eq '1') { [Console]::Error.WriteLine('fake Codex diagnostic'); [Console]::Error.Flush() }; $counter++; $result=@{thread=@{id=('codex-thread-' + $counter)}} } elseif($request.method -eq 'thread/resume') { $threadId=$request.params.threadId; if($env:FAKE_CODEX_RESUME_USAGE -eq '1') { $usage=@{method='thread/tokenUsage/updated';params=@{threadId=$threadId;tokenUsage=@{total=@{totalTokens=123}}}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($usage); [Console]::Out.Flush() }; $result=@{thread=@{id=$threadId}} } elseif($request.method -eq 'turn/start') { $turnCounter++; $threadId=$request.params.threadId; $turnId=('provider-turn-' + $turnCounter); $started=@{method='turn/started';params=@{threadId=$threadId;turn=@{id=$turnId;status='inProgress'}}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($started); $delta=@{method='item/agentMessage/delta';params=@{threadId=$threadId;turnId=$turnId;itemId=('item-' + $turnCounter);delta='hello'}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($delta); $completed=@{method='turn/completed';params=@{threadId=$threadId;turn=@{id=$turnId;status='completed';items=@(@{id=('item-' + $turnCounter);type='agentMessage';text='hello'})}}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($completed); [Console]::Out.Flush(); $result=@{turn=@{id=$turnId}} } else { $result=@{} }; $response=@{id=$request.id;result=$result} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($response); [Console]::Out.Flush() }"
+ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$counter=0; $turnCounter=0; while($null -ne ($line=[Console]::In.ReadLine())) { Add-Content -LiteralPath $env:FAKE_CODEX_LOG -Value $line; $request=$line | ConvertFrom-Json; if($null -eq $request.id) { if($request.method -eq 'initialized' -and $env:FAKE_CODEX_UNSUPPORTED_REQUEST -eq '1') { $serverRequest=@{id=999;method='workspace/unknown';params=@{sentinel='unsupported-server-request'}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($serverRequest); [Console]::Out.Flush() }; continue }; if($null -eq $request.method) { continue }; if($request.method -eq 'initialize') { $result=@{userAgent='fake-codex';codexHome='fake-home';platformFamily='windows';platformOs='windows'} } elseif($request.method -eq 'thread/start') { if($env:FAKE_CODEX_STDERR -eq '1') { [Console]::Error.WriteLine('fake Codex diagnostic'); [Console]::Error.Flush() }; $counter++; $result=@{thread=@{id=('codex-thread-' + $counter)}} } elseif($request.method -eq 'thread/resume') { $threadId=$request.params.threadId; if($env:FAKE_CODEX_RESUME_USAGE -eq '1') { $usage=@{method='thread/tokenUsage/updated';params=@{threadId=$threadId;tokenUsage=@{total=@{totalTokens=123}}}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($usage); [Console]::Out.Flush() }; $result=@{thread=@{id=$threadId}} } elseif($request.method -eq 'turn/start') { $turnCounter++; $threadId=$request.params.threadId; $turnId=('provider-turn-' + $turnCounter); $started=@{method='turn/started';params=@{threadId=$threadId;turn=@{id=$turnId;status='inProgress'}}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($started); $delta=@{method='item/agentMessage/delta';params=@{threadId=$threadId;turnId=$turnId;itemId=('item-' + $turnCounter);delta='hello'}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($delta); $completed=@{method='turn/completed';params=@{threadId=$threadId;turn=@{id=$turnId;status='completed';items=@(@{id=('item-' + $turnCounter);type='agentMessage';text='hello'})}}} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($completed); [Console]::Out.Flush(); $result=@{turn=@{id=$turnId}} } elseif($request.method -eq 'thread/unsubscribe' -and $env:FAKE_CODEX_END -eq 'timeout') { continue } elseif($request.method -eq 'thread/unsubscribe' -and $env:FAKE_CODEX_END -eq 'disconnect') { break } elseif($request.method -eq 'thread/unsubscribe' -and $env:FAKE_CODEX_END -eq 'reject') { [Console]::Out.WriteLine((@{id=$request.id;error=@{code=-32000;message='rejected'}} | ConvertTo-Json -Compress)); [Console]::Out.Flush(); continue } else { $result=@{} }; $response=@{id=$request.id;result=$result} | ConvertTo-Json -Compress -Depth 10; [Console]::Out.WriteLine($response); [Console]::Out.Flush() }"
 "#,
                 )
             } else {
@@ -2116,6 +2209,12 @@ while IFS= read -r line; do
      *'"method":"thread/resume"'*) thread_id=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p'); if [ "${FAKE_CODEX_RESUME_USAGE:-}" = "1" ]; then printf '{"method":"thread/tokenUsage/updated","params":{"threadId":"%s","tokenUsage":{"total":{"totalTokens":123}}}}\n' "$thread_id"; fi; printf '{"id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$thread_id" ;;
      *'"method":"turn/interrupt"'*) thread_id=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p'); turn_id=$(printf '%s' "$line" | sed -n 's/.*"turnId":"\([^"]*\)".*/\1/p'); printf '{"id":%s,"result":{}}\n' "$id"; case "${FAKE_CODEX_INTERRUPT_MODE:-interrupted}" in interrupted) printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","status":"interrupted","items":[]}}}\n' "$thread_id" "$turn_id" ;; natural) printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","status":"completed","items":[]}}}\n' "$thread_id" "$turn_id" ;; esac ;;
      *'"method":"turn/start"'*) turn_counter=$((turn_counter + 1)); thread_id=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p'); turn_id="provider-turn-$turn_counter"; item_id="item-$turn_counter"; printf '{"method":"turn/started","params":{"threadId":"%s","turn":{"id":"%s","status":"inProgress"}}}\n' "$thread_id" "$turn_id"; if [ "${FAKE_CODEX_HOLD_TURNS:-}" = "1" ]; then printf '{"id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$turn_id"; continue; fi; printf '{"method":"item/agentMessage/delta","params":{"threadId":"%s","turnId":"%s","itemId":"%s","delta":"hello"}}\n' "$thread_id" "$turn_id" "$item_id"; printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"%s","status":"completed","items":[{"id":"%s","type":"agentMessage","text":"hello"}]}}}\n' "$thread_id" "$turn_id" "$item_id"; printf '{"id":%s,"result":{"turn":{"id":"%s"}}}\n' "$id" "$turn_id" ;;
+    *'"method":"thread/unsubscribe"'*) case "${FAKE_CODEX_END:-}" in
+      timeout) ;;
+      disconnect) break ;;
+      reject) printf '{"id":%s,"error":{"code":-32000,"message":"rejected"}}\n' "$id" ;;
+      *) printf '{"id":%s,"result":{}}\n' "$id" ;;
+    esac ;;
     *'"error":'*) : ;;
     *) printf '{"id":%s,"result":{}}\n' "$id" ;;
   esac
@@ -2322,6 +2421,127 @@ done
             "codex-thread"
         );
         assert!(parse_provider_thread_id("thread/start", &json!({"threadId":"wrong"})).is_err());
+    }
+
+    #[test]
+    fn detached_lock_is_single_flight_until_the_last_waiter_leaves() {
+        let mappings = Mutex::new(SessionMappings::default());
+        let first = SessionLock::new(&mappings, "one");
+        let first_guard = first.lock();
+        let ready = Barrier::new(2);
+        let proceed = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let waiter = SessionLock::new(&mappings, "one");
+                ready.wait();
+                assert!(waiter.lock.try_lock().is_err());
+                proceed.wait();
+                let _guard = waiter.lock();
+            });
+            ready.wait();
+            mappings.lock().unwrap().remove_pedelec("one");
+            mappings.lock().unwrap().clear(); // Disconnect while both leases exist.
+            let after_detach = SessionLock::new(&mappings, "one");
+            assert!(Arc::ptr_eq(&first.lock, &after_detach.lock));
+            let independent = SessionLock::new(&mappings, "two");
+            assert!(independent.lock.try_lock().is_ok());
+            proceed.wait();
+            drop(first_guard);
+        });
+        drop(first);
+        assert!(mappings.lock().unwrap().session_locks.is_empty());
+    }
+
+    #[test]
+    fn fake_codex_thousand_sessions_reclaim_mappings_and_keep_the_shared_runtime() {
+        let server = FakeAppServer::new();
+        let controller = CodexAppServerController::spawn(server.launch_config()).unwrap();
+        let config = CodexSessionConfig {
+            model: None,
+            effort: None,
+            cwd: server._directory.path().to_owned(),
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox: CodexSandboxMode::ReadOnly,
+            developer_instructions: String::new(),
+            config: HashMap::new(),
+        };
+        let turn = CodexTurnConfig {
+            input: "test".into(),
+            cwd: config.cwd.clone(),
+            model: None,
+            effort: None,
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_policy: CodexTurnSandboxPolicy::DangerFullAccess,
+        };
+        let active = controller.ensure_session("active", None, &config).unwrap();
+        for n in 0..1_000 {
+            let id = format!("stress-{n}");
+            let session = controller.ensure_session(&id, None, &config).unwrap();
+            assert_eq!(
+                controller
+                    .loaded_pedelec_thread_id(&session.provider_thread_id)
+                    .as_deref(),
+                Some(id.as_str())
+            );
+            if n % 20 == 0 {
+                controller
+                    .start_turn(
+                        &id,
+                        &session.provider_thread_id,
+                        &format!("local-{n}"),
+                        &turn,
+                    )
+                    .unwrap();
+                assert_eq!(wait_for_turn_terminal(&controller).0, id);
+            }
+            controller.end_session(&id, None).unwrap();
+            assert!(controller
+                .loaded_pedelec_thread_id(&session.provider_thread_id)
+                .is_none());
+            assert!(controller.mappings.lock().unwrap().session_locks.is_empty());
+            assert_eq!(controller.loaded_sessions().len(), 1);
+            assert_eq!(controller.transport.protocol_writer_count(), 1);
+        }
+        assert!(
+            controller
+                .ensure_session("active", Some(&active.provider_thread_id), &config)
+                .unwrap()
+                .already_loaded
+        );
+        controller.end_session("active", None).unwrap();
+        assert!(controller.loaded_sessions().is_empty());
+        assert_eq!(controller.transport.protocol_writer_count(), 0);
+        assert!(controller.is_healthy());
+        controller.shutdown().unwrap();
+    }
+
+    #[test]
+    fn unsubscribe_rejection_timeout_and_disconnect_release_the_session_writer() {
+        for mode in ["reject", "timeout", "disconnect"] {
+            let server = FakeAppServer::new();
+            let mut launch = server.launch_config().with_env("FAKE_CODEX_END", mode);
+            launch.control_timeout = Duration::from_secs(2);
+            let controller = CodexAppServerController::spawn(launch).unwrap();
+            let config = CodexSessionConfig {
+                model: None,
+                effort: None,
+                cwd: server._directory.path().to_owned(),
+                approval_policy: CodexApprovalPolicy::Never,
+                sandbox: CodexSandboxMode::ReadOnly,
+                developer_instructions: String::new(),
+                config: HashMap::new(),
+            };
+            controller.ensure_session("thread", None, &config).unwrap();
+            assert_eq!(controller.transport.protocol_writer_count(), 1);
+            let result = controller.end_session("thread", None);
+            assert_eq!(result.is_err(), mode == "disconnect", "{mode}: {result:?}");
+            assert_eq!(controller.transport.protocol_writer_count(), 0);
+            assert!(controller.loaded_sessions().is_empty());
+            assert!(controller.mappings.lock().unwrap().session_locks.is_empty());
+            if mode != "disconnect" {
+                assert!(controller.is_healthy());
+            }
+        }
     }
 
     #[test]
@@ -3419,7 +3639,6 @@ done
         (controller, turn, first, second)
     }
 
-    #[cfg(unix)]
     fn wait_for_turn_terminal(
         controller: &CodexAppServerController,
     ) -> (String, Option<String>, CodexTurnStatus) {

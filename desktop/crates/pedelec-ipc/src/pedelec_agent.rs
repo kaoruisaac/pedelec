@@ -54,7 +54,6 @@ pub struct PedelecAgentRuntimeDispatcher {
     typed_controller: Arc<Mutex<Option<Arc<PedelecAgentServerController>>>>,
     event_pumps: Arc<Mutex<HashSet<u64>>>,
     traffic_pumps: Arc<Mutex<HashSet<u64>>>,
-    stopped_generations: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl PedelecAgentRuntimeDispatcher {
@@ -77,7 +76,6 @@ impl PedelecAgentRuntimeDispatcher {
             typed_controller: Arc::new(Mutex::new(None)),
             event_pumps: Arc::new(Mutex::new(HashSet::new())),
             traffic_pumps: Arc::new(Mutex::new(HashSet::new())),
-            stopped_generations: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -307,7 +305,6 @@ impl PedelecAgentRuntimeDispatcher {
         let runtime = Arc::clone(&self.core_runtime);
         let current_controller = Arc::clone(&self.typed_controller);
         let event_pumps = Arc::clone(&self.event_pumps);
-        let stopped_generations = Arc::clone(&self.stopped_generations);
         let provider = self.provider.clone();
         let product = self.product.clone();
         thread::spawn(move || {
@@ -556,10 +553,8 @@ impl PedelecAgentRuntimeDispatcher {
                         }
                         mark_runtime_stopped(
                             &runtime,
-                            &stopped_generations,
                             provider.clone(),
-                            generation,
-                            pid,
+                            &controller,
                             "runtime disconnected",
                         );
                         break;
@@ -601,10 +596,8 @@ impl PedelecAgentRuntimeDispatcher {
         if let Some(controller) = controller {
             mark_runtime_stopped(
                 &self.core_runtime,
-                &self.stopped_generations,
                 self.provider.clone(),
-                controller.generation(),
-                controller.process_id(),
+                &controller,
                 "desktop shutdown",
             );
         }
@@ -623,10 +616,8 @@ impl PedelecAgentRuntimeDispatcher {
         let process_id = controller.process_id();
         mark_runtime_stopped(
             &self.core_runtime,
-            &self.stopped_generations,
             self.provider.clone(),
-            generation,
-            process_id,
+            &controller,
             reason,
         );
         controller.retire();
@@ -688,10 +679,8 @@ impl PedelecAgentRuntimeDispatcher {
                 });
                 mark_runtime_stopped(
                     &self.core_runtime,
-                    &self.stopped_generations,
                     self.provider.clone(),
-                    controller.generation(),
-                    controller.process_id(),
+                    &controller,
                     &message,
                 );
                 let error = end_disconnect_error(
@@ -1053,32 +1042,17 @@ fn record_runtime_diagnostic(runtime: &SharedCoreRuntime, diagnostic: ProviderRu
 
 fn mark_runtime_stopped(
     runtime: &SharedCoreRuntime,
-    stopped_generations: &Mutex<HashSet<u64>>,
     provider: ProviderCode,
-    generation: u64,
-    process_id: u32,
+    controller: &PedelecAgentServerController,
     reason: &str,
 ) {
-    let should_emit = stopped_generations
-        .lock()
-        .map(|mut generations| {
-            if !generations.insert(generation) {
-                return false;
-            }
-            if generations.len() > 2048 {
-                generations.clear();
-                generations.insert(generation);
-            }
-            true
-        })
-        .unwrap_or(true);
-    if should_emit {
+    if controller.claim_stopped_diagnostic() {
         record_runtime_diagnostic(
             runtime,
             ProviderRuntimeDiagnostic::ProviderRuntimeStopped {
                 provider,
-                runtime_generation: generation,
-                process_id,
+                runtime_generation: controller.generation(),
+                process_id: controller.process_id(),
                 reason: reason.to_string(),
             },
         );
